@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>Pippo</title>
+    <link rel="stylesheet" href="./src/settings.css" />
+  </head>
+  <body>
+    <div class="accent-line" aria-hidden="true"></div>
+    <header class="top" data-tauri-drag-region>
+      <div class="brand" data-tauri-drag-region>
+        <div class="logo-wrap" data-tauri-drag-region>
+          <img src="/logo.png" alt="" class="logo" draggable="false" />
+        </div>
+        <div data-tauri-drag-region>
+          <h1 data-tauri-drag-region>Pippo</h1>
+          <p class="tagline" data-tauri-drag-region>Голосовой ввод в любое поле</p>
+        </div>
+      </div>
+    </header>
+    <main id="app"></main>
+    <div class="toast" id="toast" role="status"></div>
+    <script type="module" src="./src/settings.ts"></script>
+  </body>
+</html>

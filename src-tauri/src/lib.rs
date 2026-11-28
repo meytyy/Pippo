@@ -1,0 +1,239 @@
+//! Pippo — voice input into any text field.
+
+pub mod audio;
+pub mod commands;
+pub mod controller;
+pub mod hotkey;
+pub mod logging;
+pub mod overlay;
+pub mod paste;
+pub mod permissions;
+pub mod settings;
+pub mod sounds;
+pub mod transcribe;
+pub mod tray;
+pub mod updater;
+
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+
+use crate::{
+    audio::Recorder,
+    controller::Phase,
+    paste::FocusTarget,
+    settings::SettingsStore,
+    transcribe::{local::LocalWhisper, models::ModelManager},
+};
+
+/// `None` while running, then the detected language (if any).
+pub type ProbeResult = Option<Option<&'static str>>;
+
+pub struct AppState {
+    pub settings: SettingsStore,
+    pub recorder: Recorder,
+    pub whisper: Arc<LocalWhisper>,
+    pub models: ModelManager,
+    pub phase: Mutex<Phase>,
+    pub focus: Mutex<Option<FocusTarget>>,
+    /// Keychain reads can be slow / prompt on macOS, so cache the key.
+    api_key: Mutex<Option<Option<String>>>,
+    /// Recording counter, so a late language probe never leaks into the next take.
+    session: std::sync::atomic::AtomicU64,
+    /// Language probe of the current recording: (session, result). `None` result =
+    /// the probe is still running.
+    pub probed_language: Mutex<Option<(u64, ProbeResult)>>,
+    /// Accessibility trust when the process started. macOS drops synthetic key
+    /// events from a process that was granted the permission after launch.
+    pub ax_at_launch: bool,
+}
+
+impl AppState {
+    pub fn api_key(&self) -> Option<String> {
+        let mut cache = self.api_key.lock();
+        cache.get_or_insert_with(settings::api_key).clone()
+    }
+
+    pub fn forget_api_key(&self) {
+        *self.api_key.lock() = None;
+    }
+
+    pub fn next_session(&self) -> u64 {
+        *self.probed_language.lock() = None;
+        self.session.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+
+    pub fn session(&self) -> u64 {
+        self.session.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Loads the local model once in the background right after launch and frees it
+/// again. The first load in a fresh process pays for disk reads and Metal pipeline
+/// setup (several seconds); doing it here keeps that off the first dictation, and
+/// idle memory is back to normal a moment later.
+fn warm_up_model(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let s = state.settings.get();
+    if s.engine != settings::EngineKind::Local || !state.models.is_downloaded(s.model) {
+        return;
+    }
+    let path = state.models.path(s.model);
+    let whisper = state.whisper.clone();
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let generation = whisper.generation();
+        let t = std::time::Instant::now();
+        if let Err(e) = whisper.ensure_loaded(&path) {
+            tracing::warn!("warm-up: {e:#}");
+            return;
+        }
+        tracing::info!("warm-up done in {:?}", t.elapsed());
+        let st = app.state::<AppState>();
+        // A recording started meanwhile owns the model now.
+        if whisper.generation() == generation && *st.phase.lock() == Phase::Idle {
+            whisper.unload();
+        }
+    });
+}
+
+const SETTINGS_LABEL: &str = "settings";
+
+/// Opens (or focuses) the settings window. It is created on demand and destroyed
+/// on close, so it costs no memory while Pippo sits in the tray.
+pub fn open_settings(app: &AppHandle) {
+    let app = app.clone();
+    let handle = app.clone();
+    let _ = handle.run_on_main_thread(move || {
+        if let Some(w) = app.get_webview_window(SETTINGS_LABEL) {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+            return;
+        }
+        let built = WebviewWindowBuilder::new(&app, SETTINGS_LABEL, WebviewUrl::App("settings.html".into()))
+            .title("Pippo")
+            .inner_size(560.0, 720.0)
+            .min_inner_size(480.0, 560.0)
+            .resizable(true)
+            .center()
+            .visible(false) // shown by the page once styled, avoids a white flash
+            .background_color(tauri::window::Color(0, 0, 0, 255))
+            .theme(Some(tauri::Theme::Dark));
+        #[cfg(target_os = "macos")]
+        let built = built
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true);
+        match built.build() {
+            Ok(w) => {
+                let _ = w.set_focus();
+            }
+            Err(e) => tracing::error!("settings window: {e}"),
+        }
+    });
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            open_settings(app);
+        }))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--autostart"]),
+        ))
+        .plugin(hotkey::plugin())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![
+            commands::get_state,
+            commands::update_settings,
+            commands::list_microphones,
+            commands::list_models,
+            commands::download_model,
+            commands::cancel_download,
+            commands::delete_model,
+            commands::set_api_key,
+            commands::get_permissions,
+            commands::request_permission,
+            commands::hotkey_capture,
+            commands::toggle_recording,
+            commands::open_logs,
+            commands::get_update_status,
+            commands::check_updates,
+            commands::install_update,
+            commands::close_update_window,
+        ])
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let paths = app.path().clone();
+            if let Ok(dir) = paths.app_log_dir() {
+                logging::init(&dir);
+            }
+            tracing::info!("Pippo {} starting", env!("CARGO_PKG_VERSION"));
+
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            let config_dir = paths.app_config_dir()?;
+            let data_dir = paths.app_data_dir()?;
+            let store = SettingsStore::load(&config_dir);
+            let first_run = !config_dir.join("settings.json").exists();
+            let s = store.get();
+
+            app.manage(AppState {
+                settings: store,
+                recorder: Recorder::default(),
+                whisper: Arc::new(LocalWhisper::default()),
+                models: ModelManager::new(data_dir.join("models")),
+                phase: Mutex::new(Phase::Idle),
+                focus: Mutex::new(None),
+                api_key: Mutex::new(None),
+                session: Default::default(),
+                probed_language: Mutex::new(None),
+                ax_at_launch: permissions::check().accessibility == permissions::Status::Granted,
+            });
+
+            if first_run {
+                // Persist defaults (incl. the recommended model) and enable autostart.
+                let st = app.state::<AppState>();
+                if let Err(e) = st.settings.update(|_| {}) {
+                    tracing::warn!("save defaults: {e:#}");
+                }
+                commands::apply_autostart(&handle, s.autostart);
+            }
+
+            if let Err(e) = overlay::create(&handle) {
+                tracing::error!("overlay: {e:#}");
+            }
+            if let Err(e) = tray::create(&handle) {
+                tracing::error!("tray: {e:#}");
+            }
+            controller::spawn(handle.clone());
+            warm_up_model(&handle);
+            updater::spawn_checker(&handle);
+            if let Err(e) = hotkey::apply(&handle, &s.hotkey) {
+                tracing::warn!("hotkey: {e:#}");
+            }
+
+            let launched_by_autostart = std::env::args().any(|a| a == "--autostart");
+            if !s.onboarding_done || !launched_by_autostart && first_run {
+                open_settings(&handle);
+            }
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .unwrap_or_else(|e| {
+            eprintln!("failed to start Pippo: {e}");
+            std::process::exit(1);
+        })
+        .run(|_app, event| {
+            // Keep running in the tray when the settings window is closed.
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                if code.is_none() {
+                    api.prevent_exit();
+                }
+            }
+        });
+}

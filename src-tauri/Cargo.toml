@@ -1,0 +1,89 @@
+[package]
+name = "pippo"
+version = "0.1.0"
+description = "Pippo — voice input into any text field"
+authors = ["Pippo"]
+edition = "2021"
+rust-version = "1.85"
+default-run = "pippo"
+
+[lib]
+name = "pippo_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pippo"
+path = "src/main.rs"
+
+# Dev tool: offline latency/quality benchmark of the transcription pipeline.
+[[bin]]
+name = "pippo-bench"
+path = "src/bin/bench.rs"
+required-features = ["bench"]
+
+[build-dependencies]
+tauri-build = { version = "2.5", features = [] }
+
+[dependencies]
+tauri = { version = "2.12", features = ["tray-icon", "image-png", "macos-private-api"] }
+tauri-plugin-global-shortcut = "2.3"
+tauri-plugin-autostart = "2.5"
+tauri-plugin-single-instance = "2.3"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+parking_lot = "0.12"
+
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+
+cpal = "0.18"
+rubato = "5"
+whisper-rs = { version = "0.16", features = ["tracing_backend"] }
+enigo = { version = "0.6", default-features = false }
+arboard = { version = "3", default-features = false, features = ["image-data"] }
+keyring = "4"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "stream", "multipart", "json", "http2"] }
+sha2 = "0.10"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["sync", "time", "fs", "io-util", "macros", "rt"] }
+tauri-plugin-updater = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+whisper-rs = { version = "0.16", features = ["metal"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSData", "NSGeometry", "NSThread"] }
+objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSPanel", "NSResponder", "NSRunningApplication", "NSWorkspace", "NSSound", "NSApplication", "NSGraphics", "NSView"] }
+block2 = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_Media_Audio",
+  "Win32_System_Registry",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+] }
+
+[features]
+# GPU backends for whisper.cpp on Windows/Linux (macOS always uses Metal).
+cuda = ["whisper-rs/cuda"]
+vulkan = ["whisper-rs/vulkan"]
+# Builds the `pippo-bench` dev tool: cargo run --release --features bench --bin pippo-bench -- <wav> [model]
+bench = []
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "unwind"
+strip = true
+
+# whisper.cpp itself is always built optimized by its own cmake build; keep
+# the Rust side of whisper-rs optimized even in dev so local runs are realistic.
+[profile.dev.package.whisper-rs-sys]
+opt-level = 3

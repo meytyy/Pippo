@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- Monochrome menu-bar glyph derived from the Pippo logo: five rounded bars, the
+       tall middle one with two eye cut-outs. Black + alpha only (macOS template image). -->
+  <defs>
+    <mask id="eyes">
+      <rect width="64" height="64" fill="#fff"/>
+      <rect x="27.2" y="22" width="3.4" height="6.2" rx="1.7" fill="#000"/>
+      <rect x="33.4" y="22" width="3.4" height="6.2" rx="1.7" fill="#000"/>
+    </mask>
+  </defs>
+  <g fill="#000">
+    <rect x="3"    y="24" width="9.5"  height="18" rx="4.75"/>
+    <rect x="14.5" y="16" width="10.5" height="33" rx="5.25"/>
+    <rect x="26.5" y="8"  width="11"   height="48" rx="5.5" mask="url(#eyes)"/>
+    <rect x="39"   y="16" width="10.5" height="33" rx="5.25"/>
+    <rect x="51.5" y="24" width="9.5"  height="18" rx="4.75"/>
+  </g>
+</svg>

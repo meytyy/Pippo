@@ -1,0 +1,10 @@
+# whisper.cpp (ggml) build flags. These env vars are forwarded to cmake by whisper-rs-sys.
+# Portable binaries: never compile ggml with -march=native, otherwise a build made on a
+# CI machine with AVX-512 crashes with "illegal instruction" on users' CPUs.
+# x86_64 builds get an explicit AVX2/FMA/F16C baseline in CI (see .github/workflows).
+# On Apple Silicon clang already defaults to -mcpu=apple-m1.
+[env]
+GGML_NATIVE = "OFF"
+# Keep whisper.cpp objects and the Rust binary on the same minimum macOS version
+# (matches bundle.macOS.minimumSystemVersion in tauri.conf.json).
+MACOSX_DEPLOYMENT_TARGET = "12.0"

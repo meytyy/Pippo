@@ -48,7 +48,7 @@
 - **Smart about silence.** Recordings shorter than 0.3 s or with no speech are ignored. Typical Whisper hallucinations (“Thanks for watching”, “Продолжение следует…”) are filtered out.
 - **Optional cloud engine.** Any OpenAI-compatible `/audio/transcriptions` API. The key is kept in the system keychain.
 - **Auto-updates.** When a new version is out, Pippo shows an “Update available” window and installs the update in one click.
-- **Lightweight.** About 10 MB installer, about 40 MB RAM when idle, 0% CPU when idle. The microphone is opened only while recording, and the model is unloaded after 10 idle minutes.
+- **Lightweight.** The installer is 12 MB on macOS (universal) and 4 MB on Windows. When idle Pippo uses about 40 MB of RAM and 0% CPU. The microphone is opened only while recording, and the model is unloaded after 10 idle minutes.
 
 ## How it works
 

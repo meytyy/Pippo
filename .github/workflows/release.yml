@@ -95,10 +95,14 @@ jobs:
           # A manual re-run replaces whatever release this tag already has.
           old=$(gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate --jq ".[] | select(.tag_name==\"$TAG\") | .id")
           for id in $old; do gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/$id"; done
-          pre=""; [ "${{ steps.version.outputs.prerelease }}" = "true" ] && pre="--prerelease"
-          gh release create "$TAG" --verify-tag --draft $pre \
-            --title "Pippo ${{ steps.version.outputs.version }}" --notes-file body.md
-          id=$(gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate --jq ".[] | select(.tag_name==\"$TAG\") | .id" | head -1)
+          # Create through the API: the response carries the id (listing releases right
+          # after creating one can still miss it).
+          jq -n --arg tag "$TAG" --arg name "Pippo ${{ steps.version.outputs.version }}" --rawfile body body.md \
+                --argjson pre "${{ steps.version.outputs.prerelease }}" \
+                '{tag_name: $tag, name: $name, body: $body, draft: true, prerelease: $pre}' > req.json
+          id=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" --input req.json --jq .id)
+          [ -n "$id" ] || { echo "::error::could not create the release"; exit 1; }
+          echo "release id $id"
           echo "id=$id" >> "$GITHUB_OUTPUT"
 
   build:
@@ -173,7 +177,12 @@ jobs:
       - name: Download release assets
         run: |
           set -euo pipefail
-          mkdir assets && cd assets
+          if [ -z "$RELEASE_ID" ]; then
+            RELEASE_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate --jq ".[] | select(.tag_name==\"$TAG\") | .id" | head -1)
+            echo "RELEASE_ID=$RELEASE_ID" >> "$GITHUB_ENV"
+          fi
+          [ -n "$RELEASE_ID" ] || { echo "::error::release for $TAG not found"; exit 1; }
+          mkdir dl && cd dl
           gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets" --paginate --jq '.[] | [.id, .name] | @tsv' |
           while IFS=$'\t' read -r id name; do
             gh api -H "Accept: application/octet-stream" "repos/${GITHUB_REPOSITORY}/releases/assets/$id" > "$name"
@@ -183,7 +192,7 @@ jobs:
       - name: Stable names + verified latest.json
         run: |
           set -euo pipefail
-          cd assets
+          cd dl
           pick() { ls $1 2>/dev/null | grep -v '^Pippo-' | head -1; }
           dmg=$(pick '*.dmg'); tgz=$(pick '*.app.tar.gz'); exe=$(pick '*-setup.exe'); msi=$(pick '*en-US.msi' || true)
           [ -n "$msi" ] || msi=$(pick '*.msi')
@@ -194,23 +203,25 @@ jobs:
           cp "$exe" ../out/Pippo-Windows-Setup.exe
           cp "$msi" ../out/Pippo-Windows.msi
 
-          # latest.json: tauri-action's file, checked and completed so a race between
-          # the two build jobs can never drop a platform. Notes = the CHANGELOG section.
+          # latest.json is rebuilt here rather than trusted as uploaded: tauri-action can
+          # leave API URLs of the draft in it, and the updater looks up the most specific
+          # key first (windows-x86_64-nsis, darwin-aarch64-app, …), so every key must point
+          # at a public download. Notes = this version's CHANGELOG section.
           base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
           enc() { jq -rn --arg s "$1" '$s|@uri'; }
           ../scripts/changelog-section.sh "$VERSION" > notes.md
-          [ -f latest.json ] || echo '{}' > latest.json
-          jq --arg v "$VERSION" --rawfile n notes.md --arg d "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+          jq -n --arg v "$VERSION" --rawfile n notes.md --arg d "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
              --rawfile ms "$tgz.sig" --arg mu "$base/$(enc "$tgz")" \
              --rawfile ws "$exe.sig" --arg wu "$base/$(enc "$exe")" '
-            .version = $v | .notes = ($n | rtrimstr("\n")) | .pub_date = (.pub_date // $d)
-            | .platforms["darwin-aarch64"] = {signature: $ms, url: $mu}
-            | .platforms["darwin-x86_64"]  = {signature: $ms, url: $mu}
-            | .platforms["windows-x86_64"] = {signature: $ws, url: $wu}
-          ' latest.json > ../out/latest.json
+            {mac: {signature: $ms, url: $mu}, win: {signature: $ws, url: $wu}} as $a
+            | {version: $v, notes: ($n | rtrimstr("\n")), pub_date: $d, platforms: {
+                "darwin-aarch64": $a.mac, "darwin-x86_64": $a.mac, "darwin-universal": $a.mac,
+                "darwin-aarch64-app": $a.mac, "darwin-x86_64-app": $a.mac, "darwin-universal-app": $a.mac,
+                "windows-x86_64": $a.win, "windows-x86_64-nsis": $a.win }}
+          ' > ../out/latest.json
           cat ../out/latest.json
-          jq -e '.version and (.platforms | has("darwin-aarch64") and has("darwin-x86_64") and has("windows-x86_64"))
-                 and ([.platforms[].signature | length > 50] | all)' ../out/latest.json > /dev/null
+          jq -e --arg base "$base/" '.version and (.platforms | has("darwin-aarch64") and has("darwin-x86_64") and has("windows-x86_64"))
+                 and ([.platforms[] | (.signature | length > 50) and (.url | startswith($base))] | all)' ../out/latest.json > /dev/null
 
       - name: Upload stable assets
         run: gh release upload "$TAG" out/* --clobber

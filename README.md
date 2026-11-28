@@ -79,7 +79,7 @@ PIPPO_API=http://127.0.0.1:8000/v1 PIPPO_API_KEY=… cargo run --release --featu
 
 ### CI
 
-`.github/workflows/build.yml`: clippy + тесты → universal `.dmg` (macos‑14) и `.msi` + NSIS
+`.github/workflows/build.yml`: clippy + тесты → universal `.dmg` (macos‑latest) и `.msi` + NSIS
 (windows‑latest) как артефакты. Ручной запуск (`workflow_dispatch`) умеет дополнительно
 собрать Windows‑версию с Vulkan.
 

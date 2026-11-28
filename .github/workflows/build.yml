@@ -31,7 +31,7 @@ env:
 
 jobs:
   test:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -54,7 +54,7 @@ jobs:
 
   macos:
     needs: test
-    runs-on: macos-14 # Apple Silicon runner; x86_64 slice is cross-compiled
+    runs-on: macos-latest # Apple Silicon runner; x86_64 slice is cross-compiled
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

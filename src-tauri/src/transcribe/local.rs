@@ -168,7 +168,11 @@ impl LocalWhisper {
         let window = encoder_window(audio.len());
         let mut text = Self::decode(&mut loaded.state, audio, opts, window)?;
         if window != FULL_WINDOW && filter::looks_degenerate(&text, secs) {
-            tracing::info!("window {window} looked degenerate, retrying with the full window: {text}");
+            // Never log the dictated text itself (privacy): only its size.
+            tracing::info!(
+                "window {window} looked degenerate ({} chars), retrying with the full window",
+                text.chars().count()
+            );
             text = Self::decode(&mut loaded.state, audio, opts, FULL_WINDOW)?;
         }
         tracing::info!("local inference: {secs:.2}s audio, window {window}, {:?}", started.elapsed());
@@ -202,7 +206,7 @@ impl LocalWhisper {
             let nsp = seg.no_speech_probability();
             let text = seg.to_str_lossy().map(|c| c.into_owned()).unwrap_or_default();
             if nsp > 0.9 {
-                tracing::debug!("dropping no-speech segment ({nsp:.2}): {text}");
+                tracing::debug!("dropping no-speech segment ({nsp:.2}, {} chars)", text.chars().count());
                 continue;
             }
             segments.push(text);

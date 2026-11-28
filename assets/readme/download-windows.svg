@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="72" viewBox="0 0 320 72" role="img" aria-label="Download for Windows — Windows 10 / 11 · x64">
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#a855f7"/><stop offset="0.28" stop-color="#ff3dbb"/><stop offset="0.52" stop-color="#ff8a3d"/><stop offset="0.76" stop-color="#22e5d4"/><stop offset="1" stop-color="#3b82f6"/></linearGradient><filter id="b" x="-10%" y="-40%" width="120%" height="180%"><feGaussianBlur stdDeviation="6"/></filter></defs>
+<rect x="6" y="6" width="308" height="60" rx="18" fill="none" stroke="url(#g)" stroke-width="3" filter="url(#b)" opacity="0.55"/>
+<rect x="6" y="6" width="308" height="60" rx="18" fill="#000" stroke="url(#g)" stroke-width="2"/>
+<g transform="translate(30 20)" fill="none" stroke="url(#g)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="12" height="12" rx="1.5"/><rect x="18" y="2" width="12" height="12" rx="1.5"/><rect x="2" y="18" width="12" height="12" rx="1.5"/><rect x="18" y="18" width="12" height="12" rx="1.5"/></g>
+<text x="80" y="35" font-family="-apple-system, BlinkMacSystemFont, &quot;SF Pro Display&quot;, &quot;Segoe UI&quot;, Inter, Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#f4f4f6">Download for Windows</text>
+<text x="80" y="55" font-family="-apple-system, BlinkMacSystemFont, &quot;SF Pro Display&quot;, &quot;Segoe UI&quot;, Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#8b8b96">Windows 10 / 11 · x64</text>
+</svg>

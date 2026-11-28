@@ -6,6 +6,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- Privacy: the dictated text is no longer written to the log file in rare retry cases (only its length is logged).
+
+### Changed
+- The “Update available” window renders release notes with headings and bullet lists.
+
 ## [0.1.0] - 2026-11-28
 
 First public release.

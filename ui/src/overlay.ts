@@ -191,10 +191,23 @@ if (inTauri) {
     });
   })();
 } else {
-  // Browser preview: overlay.html?demo=recording|transcribing|done|error
-  const demo = (new URLSearchParams(location.search).get("demo") ?? "recording") as Phase;
-  document.body.style.background = "#1a1a1f";
-  setPhase(demo, demo === "error" ? "Нет доступа к микрофону" : null);
+  // Browser preview: overlay.html?demo=recording|transcribing|done|error|sequence
+  // (`sequence` loops the whole flow — used to record assets/demo.gif). `bg=` sets the page colour.
+  const q = new URLSearchParams(location.search);
+  const demo = q.get("demo") ?? "recording";
+  document.body.style.background = `#${q.get("bg") ?? "1a1a1f"}`;
+  if (demo === "sequence") {
+    const steps: [Phase, number][] = [["recording", 2800], ["transcribing", 1100], ["done", 700], ["hidden", 900]];
+    let i = 0;
+    const next = () => {
+      const [p, ms] = steps[i++ % steps.length];
+      setPhase(p, null);
+      setTimeout(next, ms);
+    };
+    next();
+  } else {
+    setPhase(demo as Phase, demo === "error" ? "Нет доступа к микрофону" : null);
+  }
   setInterval(() => {
     const t = performance.now() / 1000;
     const syllables = Math.max(0, Math.sin(t * 5.1)) * (0.55 + 0.45 * Math.sin(t * 0.9));

@@ -6,6 +6,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-11-28
+
 ### Fixed
 - Privacy: the dictated text is no longer written to the log file in rare retry cases (only its length is logged).
 

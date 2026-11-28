@@ -12,6 +12,9 @@ if [ -n "${UPDATER_KEY:-}" ]; then
   put TAURI_SIGNING_PRIVATE_KEY "$UPDATER_KEY"
   put TAURI_SIGNING_PRIVATE_KEY_PASSWORD "${UPDATER_KEY_PASSWORD:-}"
   echo "updater signing: on"
+elif [ "${REQUIRE_UPDATER_KEY:-}" = "1" ]; then
+  echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is not set: a release without it could never be installed as an update"
+  exit 1
 else
   put TAURI_EXTRA '--config {"bundle":{"createUpdaterArtifacts":false}}'
   echo "::warning::TAURI_SIGNING_PRIVATE_KEY secret is not set: building without auto-update bundles"

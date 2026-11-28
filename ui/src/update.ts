@@ -26,7 +26,7 @@ function mock(): Status {
     state,
     current: "0.1.0",
     version: "0.2.0",
-    notes: "• Быстрее распознавание коротких фраз\n• Точнее определение языка\n• Окно обновлений",
+    notes: "### Changed\n- Faster recognition of short phrases\n- More reliable `ru`/`en` detection\n\n### Added\n- **Update** window",
     downloaded: 3_400_000,
     total: 7_900_000,
     error: state === "error" ? "нет соединения с сервером обновлений" : null,
@@ -35,6 +35,35 @@ function mock(): Status {
 
 const esc = (s: string) =>
   s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+/** Minimal Markdown for CHANGELOG sections: headings, bullets, `code`, **bold**. */
+function notesHtml(md: string): string {
+  const inline = (t: string) =>
+    esc(t)
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
+  const out: string[] = [];
+  let list = false;
+  for (const raw of md.split("\n")) {
+    const line = raw.trimEnd();
+    const bullet = /^\s*[-*•]\s+(.*)$/.exec(line);
+    if (!bullet && list) {
+      out.push("</ul>");
+      list = false;
+    }
+    if (bullet) {
+      if (!list) out.push("<ul>");
+      list = true;
+      out.push(`<li>${inline(bullet[1])}</li>`);
+    } else if (/^#{1,6}\s+/.test(line)) {
+      out.push(`<h3>${inline(line.replace(/^#{1,6}\s+/, ""))}</h3>`);
+    } else if (line.trim()) {
+      out.push(`<p>${inline(line)}</p>`);
+    }
+  }
+  if (list) out.push("</ul>");
+  return out.join("");
+}
+
 const mb = (b: number) => `${(b / 1_048_576).toFixed(1)} МБ`;
 
 function render() {
@@ -57,9 +86,9 @@ function render() {
     case "available":
       title = "Доступно обновление";
       sub = `<span class="ver">Pippo ${esc(s.version ?? "")}</span> · сейчас ${esc(s.current)}`;
-      body = s.notes ? `<div class="notes">${esc(s.notes)}</div>` : "";
+      body = s.notes ? `<div class="notes">${notesHtml(s.notes)}</div>` : "";
       actions = `<button class="btn" data-a="later">Позже</button>
-        <button class="btn primary" data-a="install">Обновить и перезапустить</button>`;
+        <button class="btn primary" data-a="install">Обновить</button>`;
       break;
     case "downloading": {
       const pct = s.total ? Math.min(100, (s.downloaded / s.total) * 100) : 0;

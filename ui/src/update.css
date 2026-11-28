@@ -68,7 +68,6 @@ body.update {
   border: 1px solid var(--line);
   color: var(--muted);
   font-size: 12.5px;
-  white-space: pre-wrap;
   user-select: text;
   -webkit-user-select: text;
 }
@@ -96,4 +95,50 @@ body.update {
   to {
     transform: rotate(360deg);
   }
+}
+
+.upd .notes h3 {
+  font-size: 11px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text);
+  margin: 8px 0 4px;
+}
+
+.upd .notes h3:first-child {
+  margin-top: 0;
+}
+
+.upd .notes ul {
+  list-style: none;
+}
+
+.upd .notes li {
+  position: relative;
+  padding-left: 14px;
+  margin: 2px 0;
+}
+
+.upd .notes li::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 0.62em;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--neon);
+}
+
+.upd .notes code {
+  font: 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.06);
+  padding: 0 4px;
+  border-radius: 4px;
+}
+
+.upd .notes p {
+  margin: 2px 0;
 }

@@ -10,3 +10,10 @@ src-tauri/gen/schemas/
 *.pem
 *.p12
 .claude/
+# models and build outputs never belong in the repo
+*.bin
+*.gguf
+*.dmg
+*.msi
+*.app.tar.gz
+*.sig

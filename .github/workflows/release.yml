@@ -1,0 +1,233 @@
+name: release
+
+# Publishes a GitHub Release for a version tag:
+#   create-release → build (macOS universal + Windows, via tauri-action) → finalize
+#
+# The release is created as a draft while the installers build and is published
+# automatically by `finalize` once every asset is uploaded and verified. That way
+# `releases/latest/download/...` (README links, in-app updater) never points at a
+# half-uploaded release.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build and publish, e.g. v0.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  CI: "true"
+  CARGO_TERM_COLOR: always
+  # Portable x86_64 baseline for whisper.cpp (GGML_NATIVE=OFF is in src-tauri/.cargo/config.toml).
+  GGML_AVX: "ON"
+  GGML_AVX2: "ON"
+  GGML_FMA: "ON"
+  GGML_F16C: "ON"
+
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.release.outputs.id }}
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.TAG }}" }
+
+      - name: Versions match the tag
+        id: version
+        run: |
+          set -euo pipefail
+          v="${TAG#v}"
+          pkg=$(jq -r .version package.json)
+          conf=$(jq -r .version src-tauri/tauri.conf.json)
+          cargo=$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -1)
+          echo "tag=$v package.json=$pkg tauri.conf.json=$conf Cargo.toml=$cargo"
+          for x in "$pkg" "$conf" "$cargo"; do
+            [ "$x" = "$v" ] || { echo "::error::version mismatch: tag $TAG vs $x (run scripts/release.sh)"; exit 1; }
+          done
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          case "$v" in *-beta*|*-rc*|*-alpha*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;; *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;; esac
+
+      - name: Release notes from CHANGELOG.md
+        run: |
+          set -euo pipefail
+          v="${{ steps.version.outputs.version }}"
+          scripts/changelog-section.sh "$v" > notes.md
+          [ -s notes.md ] || { echo "::error::CHANGELOG.md has no section for [$v]"; exit 1; }
+          {
+            cat notes.md
+            echo
+            echo "---"
+            echo
+            echo "### Download"
+            echo
+            echo "| Platform | File |"
+            echo "|---|---|"
+            echo "| macOS 12+ (Apple Silicon & Intel) | [Pippo-macOS.dmg](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/Pippo-macOS.dmg) |"
+            echo "| Windows 10/11 x64 | [Pippo-Windows-Setup.exe](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/Pippo-Windows-Setup.exe) |"
+            echo
+            echo "**macOS:** the app is not notarized yet — right-click Pippo.app → **Open** on first launch (or run \`xattr -cr /Applications/Pippo.app\`), then allow Microphone and Accessibility."
+            echo
+            echo "**Windows:** if SmartScreen warns about an unknown publisher, click **More info → Run anyway**."
+            echo
+            echo "Already installed? Pippo offers this update by itself (or tray → «Проверить обновления»)."
+          } > body.md
+          cat body.md
+
+      - name: Create draft release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # A manual re-run replaces whatever release this tag already has.
+          old=$(gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate --jq ".[] | select(.tag_name==\"$TAG\") | .id")
+          for id in $old; do gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/$id"; done
+          pre=""; [ "${{ steps.version.outputs.prerelease }}" = "true" ] && pre="--prerelease"
+          gh release create "$TAG" --verify-tag --draft $pre \
+            --title "Pippo ${{ steps.version.outputs.version }}" --notes-file body.md
+          id=$(gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate --jq ".[] | select(.tag_name==\"$TAG\") | .id" | head -1)
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: create-release
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: macos-latest # Apple Silicon runner, x86_64 slice cross-compiled
+            args: --target universal-apple-darwin --bundles app,dmg
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+          - platform: windows-latest
+            args: --bundles nsis,msi
+            rust_targets: ""
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.TAG }}" }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: "${{ matrix.rust_targets }}" }
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: src-tauri, key: "${{ matrix.platform }}-release" }
+
+      - name: Signing setup
+        shell: bash
+        env:
+          REQUIRE_UPDATER_KEY: "1"
+          UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          UPDATER_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: .github/signing-env.sh
+
+      - uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LIBCLANG_PATH: ${{ runner.os == 'Windows' && 'C:\Program Files\LLVM\bin' || '' }}
+        with:
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          tagName: ${{ env.TAG }}
+          releaseDraft: true # published by `finalize` once everything is uploaded
+          prerelease: ${{ needs.create-release.outputs.prerelease == 'true' }}
+          tauriScript: npx tauri
+          args: ${{ matrix.args }}
+          uploadUpdaterJson: true
+          updaterJsonPreferNsis: true
+          retryAttempts: 1
+
+  finalize:
+    needs: [create-release, build]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.create-release.outputs.version }}
+      RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.TAG }}" }
+
+      - name: Download release assets
+        run: |
+          set -euo pipefail
+          mkdir assets && cd assets
+          gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets" --paginate --jq '.[] | [.id, .name] | @tsv' |
+          while IFS=$'\t' read -r id name; do
+            gh api -H "Accept: application/octet-stream" "repos/${GITHUB_REPOSITORY}/releases/assets/$id" > "$name"
+          done
+          ls -la
+
+      - name: Stable names + verified latest.json
+        run: |
+          set -euo pipefail
+          cd assets
+          pick() { ls $1 2>/dev/null | grep -v '^Pippo-' | head -1; }
+          dmg=$(pick '*.dmg'); tgz=$(pick '*.app.tar.gz'); exe=$(pick '*-setup.exe'); msi=$(pick '*en-US.msi' || true)
+          [ -n "$msi" ] || msi=$(pick '*.msi')
+          for f in "$dmg" "$tgz" "$exe" "$msi"; do [ -n "$f" ] || { echo "::error::missing installer asset"; exit 1; }; done
+          [ -s "$tgz.sig" ] && [ -s "$exe.sig" ] || { echo "::error::updater signatures missing"; exit 1; }
+          mkdir ../out
+          cp "$dmg" ../out/Pippo-macOS.dmg
+          cp "$exe" ../out/Pippo-Windows-Setup.exe
+          cp "$msi" ../out/Pippo-Windows.msi
+
+          # latest.json: tauri-action's file, checked and completed so a race between
+          # the two build jobs can never drop a platform. Notes = the CHANGELOG section.
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          enc() { jq -rn --arg s "$1" '$s|@uri'; }
+          ../scripts/changelog-section.sh "$VERSION" > notes.md
+          [ -f latest.json ] || echo '{}' > latest.json
+          jq --arg v "$VERSION" --rawfile n notes.md --arg d "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+             --rawfile ms "$tgz.sig" --arg mu "$base/$(enc "$tgz")" \
+             --rawfile ws "$exe.sig" --arg wu "$base/$(enc "$exe")" '
+            .version = $v | .notes = ($n | rtrimstr("\n")) | .pub_date = (.pub_date // $d)
+            | .platforms["darwin-aarch64"] = {signature: $ms, url: $mu}
+            | .platforms["darwin-x86_64"]  = {signature: $ms, url: $mu}
+            | .platforms["windows-x86_64"] = {signature: $ws, url: $wu}
+          ' latest.json > ../out/latest.json
+          cat ../out/latest.json
+          jq -e '.version and (.platforms | has("darwin-aarch64") and has("darwin-x86_64") and has("windows-x86_64"))
+                 and ([.platforms[].signature | length > 50] | all)' ../out/latest.json > /dev/null
+
+      - name: Upload stable assets
+        run: gh release upload "$TAG" out/* --clobber
+
+      - name: Publish
+        run: |
+          set -euo pipefail
+          latest="--latest"; [ "${{ needs.create-release.outputs.prerelease }}" = "true" ] && latest="--latest=false"
+          gh release edit "$TAG" --draft=false $latest
+
+      - name: Verify download links
+        run: |
+          set -euo pipefail
+          sleep 10
+          if [ "${{ needs.create-release.outputs.prerelease }}" = "true" ]; then
+            base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          else
+            base="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download"
+          fi
+          for f in Pippo-macOS.dmg Pippo-Windows-Setup.exe Pippo-Windows.msi latest.json; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -L "$base/$f")
+            echo "$code  $base/$f"
+            [ "$code" = 200 ] || exit 1
+          done
+          curl -sL "$base/latest.json" | jq -e --arg v "$VERSION" '.version == $v' > /dev/null

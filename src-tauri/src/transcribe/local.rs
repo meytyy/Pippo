@@ -1,14 +1,14 @@
-//! Local Whisper (whisper.cpp via whisper-rs). Metal on macOS, CPU (or CUDA/Vulkan
-//! via cargo features) on Windows.
+//! Local Whisper (whisper.cpp via whisper-rs). Metal on macOS, Vulkan (with a CPU
+//! fallback) or CPU on Windows.
 //!
-//! The model is loaded lazily on first use (and pre-warmed when a recording starts,
-//! so loading overlaps with speaking) and dropped after N idle minutes.
+//! The model is loaded lazily when a recording starts (so loading overlaps with
+//! speaking) and dropped after N idle minutes.
 
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Once,
     },
     time::Instant,
 };
@@ -35,9 +35,21 @@ pub struct LocalWhisper {
     loaded: Mutex<Option<Loaded>>,
     /// Bumped on every use; the idle-unload timer only fires if it is unchanged.
     generation: AtomicU64,
+    /// GPU disabled in the settings (applies from the next load).
+    cpu_only: AtomicBool,
 }
 
 impl LocalWhisper {
+    /// Takes effect at the next model load (callers unload when it changes).
+    pub fn set_use_gpu(&self, on: bool) {
+        self.cpu_only.store(!on, Ordering::SeqCst);
+    }
+
+    fn use_gpu(&self) -> bool {
+        // PIPPO_FORCE_CPU=1: diagnostics / benchmarking of the CPU path.
+        !self.cpu_only.load(Ordering::SeqCst) && std::env::var_os("PIPPO_FORCE_CPU").is_none()
+    }
+
     pub fn touch(&self) -> u64 {
         self.generation.fetch_add(1, Ordering::SeqCst) + 1
     }
@@ -61,26 +73,34 @@ impl LocalWhisper {
     /// Loads `path` (if a different/no model is loaded). Blocks; call off the UI thread.
     pub fn ensure_loaded(&self, path: &Path) -> anyhow::Result<()> {
         let mut guard = self.loaded.lock();
-        Self::load_locked(&mut guard, path)
+        self.load_locked(&mut guard, path)
     }
 
-    fn load_locked(slot: &mut Option<Loaded>, path: &Path) -> anyhow::Result<()> {
+    fn load_locked(&self, slot: &mut Option<Loaded>, path: &Path) -> anyhow::Result<()> {
         if slot.as_ref().is_some_and(|l| l.path == path) {
             return Ok(());
         }
         *slot = None; // free the previous model first
         let started = Instant::now();
         let path_str = path.to_str().ok_or_else(|| anyhow!("bad model path"))?;
-        let mut params = WhisperContextParameters::default();
-        // PIPPO_FORCE_CPU=1: diagnostics / benchmarking of the CPU path.
-        params
-            .use_gpu(std::env::var_os("PIPPO_FORCE_CPU").is_none())
-            .flash_attn(std::env::var_os("PIPPO_NO_FLASH").is_none());
-        let ctx = WhisperContext::new_with_params(path_str, params)
-            .map_err(|e| anyhow!("не удалось загрузить модель: {e}"))?;
-        let state = ctx.create_state().map_err(|e| anyhow!("whisper state: {e}"))?;
+        let gpu = self.use_gpu();
+        static DEVICES: Once = Once::new();
+        DEVICES.call_once(|| {
+            // ggml backends are initialised by the load anyway: say which one is used.
+            let d = crate::diag::ggml_devices(gpu);
+            tracing::info!("whisper backend: {} | devices: [{}]", d.backend, d.devices.join("; "));
+        });
+        let (ctx, state) = match Self::create(path_str, gpu) {
+            Ok(v) => v,
+            // A broken GPU driver must not make Pippo unusable: retry on the CPU.
+            Err(e) if gpu => {
+                tracing::warn!("GPU load failed ({e:#}), falling back to CPU");
+                Self::create(path_str, false)?
+            }
+            Err(e) => return Err(e),
+        };
         tracing::info!(
-            "loaded {} in {:?}",
+            "loaded {} in {:?} (gpu {gpu})",
             path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
             started.elapsed()
         );
@@ -90,6 +110,16 @@ impl LocalWhisper {
             _ctx: ctx,
         });
         Ok(())
+    }
+
+    fn create(path: &str, gpu: bool) -> anyhow::Result<(WhisperContext, WhisperState)> {
+        let mut params = WhisperContextParameters::default();
+        params
+            .use_gpu(gpu)
+            .flash_attn(std::env::var_os("PIPPO_NO_FLASH").is_none());
+        let ctx = WhisperContext::new_with_params(path, params).map_err(|e| anyhow!("не удалось загрузить модель: {e}"))?;
+        let state = ctx.create_state().map_err(|e| anyhow!("whisper state: {e}"))?;
+        Ok((ctx, state))
     }
 
     /// Language identification on the first seconds of speech.
@@ -105,7 +135,7 @@ impl LocalWhisper {
     /// Returns the language and the detector's confidence in it.
     pub fn detect_language(&self, path: &Path, audio: &[f32]) -> anyhow::Result<Option<(&'static str, f32)>> {
         let mut guard = self.loaded.lock();
-        Self::load_locked(&mut guard, path)?;
+        self.load_locked(&mut guard, path)?;
         let loaded = guard.as_mut().ok_or_else(|| anyhow!("model not loaded"))?;
         let started = Instant::now();
         let clip = &audio[..audio.len().min(PROBE_SAMPLES)];
@@ -125,12 +155,15 @@ impl LocalWhisper {
         Ok(lang)
     }
 
-    /// Threads given to whisper.cpp.
+    /// Threads given to whisper.cpp: one per physical core (performance cores on
+    /// Apple Silicon). Hyper-threads and efficiency cores only make ggml's
+    /// barrier-synchronised matmuls wait for the slowest thread.
+    /// `PIPPO_THREADS=N` overrides (diagnostics).
     pub fn threads() -> usize {
         if let Some(n) = std::env::var("PIPPO_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) {
             return n.max(1);
         }
-        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8)
+        crate::diag::physical_cores().clamp(1, 8)
     }
 
     fn base_params<'a, 'b>() -> FullParams<'a, 'b> {
@@ -155,7 +188,7 @@ impl LocalWhisper {
     /// 30 s window, so speed never costs accuracy.
     pub fn transcribe_with(&self, path: &Path, audio: &[f32], opts: &TranscribeOptions) -> anyhow::Result<String> {
         let mut guard = self.loaded.lock();
-        Self::load_locked(&mut guard, path)?;
+        self.load_locked(&mut guard, path)?;
         let loaded = guard.as_mut().ok_or_else(|| anyhow!("model not loaded"))?;
 
         // whisper.cpp wants at least ~1 s of input; pad short clips with silence.
@@ -202,6 +235,9 @@ impl LocalWhisper {
         // early instead of letting it run to the 224-token limit.
         let secs = audio.len() as f32 / WHISPER_RATE as f32;
         params.set_max_tokens((secs * 10.0) as i32 + 24);
+        // A dictated phrase that fits one 30 s window is one segment: skips the
+        // segment-boundary bookkeeping (and the extra decoder passes it can cause).
+        params.set_single_segment(secs <= 28.0);
         params.set_no_speech_thold(0.6);
         if let Some(p) = opts.prompt.as_deref() {
             params.set_initial_prompt(p);
@@ -226,12 +262,18 @@ impl LocalWhisper {
 const FULL_WINDOW: i32 = 1500;
 
 /// Encoder frames for a clip of `samples` (50 frames per second of audio):
-/// 1.5× the clip + 3 s headroom, multiple of 64, at least [`MIN_WINDOW`]. Long clips get the full window.
-/// `PIPPO_FULL_AUDIO_CTX=1` disables the optimisation.
-/// Smaller windows are faster but large-v3 gets unstable on short phrases: it
-/// loops ("Раз, два. Раз, два. …") or drops words. 1024 (≈20 s) was stable on every
-/// test clip and still costs only ~0.35 s of the full window's ~1.3 s on an M2.
-const MIN_WINDOW: i32 = 1024;
+/// 1.5× the clip + 3 s headroom, multiple of 64, at least [`MIN_WINDOW`]. Long clips
+/// get the full window. `PIPPO_FULL_AUDIO_CTX=1` disables the optimisation,
+/// `PIPPO_MIN_WINDOW=N` changes the floor (benchmarking).
+///
+/// Whisper always encodes 30 s unless told otherwise; sizing the window to the
+/// phrase is what makes short dictation fast (bench, Apple M2, 5 s clip: turbo on
+/// Metal 1.0 → 0.5 s, small q5 on CPU 1.06 → 0.42 s, same WER on every clip).
+/// The floor keeps the language probe — which reuses the previous window — away
+/// from the ≈6 s windows where it used to call Russian English; at 512 it was
+/// 6/6 correct with p ≥ 0.96 for base, small and turbo. Window artefacts
+/// (loops, dropped words) are still caught by the full-window retry.
+const MIN_WINDOW: i32 = 512;
 
 pub fn encoder_window(samples: usize) -> i32 {
     if std::env::var_os("PIPPO_FULL_AUDIO_CTX").is_some() {
@@ -239,10 +281,14 @@ pub fn encoder_window(samples: usize) -> i32 {
     }
     let frames = samples as f32 / (WHISPER_RATE as f32 / 50.0);
     let w = ((frames * 1.5 + 150.0).ceil() as i32 + 63) / 64 * 64;
+    let min = std::env::var("PIPPO_MIN_WINDOW")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(MIN_WINDOW);
     if w >= FULL_WINDOW {
         FULL_WINDOW
     } else {
-        w.max(MIN_WINDOW)
+        w.max(min)
     }
 }
 

@@ -127,7 +127,7 @@ fn main() -> anyhow::Result<()> {
     anyhow::ensure!(!wavs.is_empty(), "no WAV files in {}", input.display());
 
     let model_name = model.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
-    let report = SystemReport::collect(LocalWhisper::threads());
+    let report = SystemReport::collect(LocalWhisper::threads(), std::env::var_os("PIPPO_FORCE_CPU").is_none());
     let variant = format!(
         "openmp {} · flash_attn {} · {}",
         if cfg!(feature = "openmp") { "on" } else { "off" },
@@ -209,6 +209,25 @@ fn main() -> anyhow::Result<()> {
             wer.map(|(w, c)| format!(" · WER {:.1}% CER {:.1}%", w * 100.0, c * 100.0)).unwrap_or_default()
         );
         println!("  → {text}");
+        if std::env::var_os("BENCH_PROBE").is_some() {
+            // The app's language probe reuses the encoder window of the previous
+            // transcription (this file's). Check it still identifies every clip.
+            let window = pippo_lib::transcribe::local::encoder_window(raw.len() * 16_000 / rate as usize);
+            let mut ok = 0;
+            let mut worst = 1.0f32;
+            for other in &wavs {
+                let (r2, rate2) = read_wav(other)?;
+                let a2 = dsp::resample_to_16k(&r2, rate2)?;
+                let Trimmed::Speech(sp) = dsp::trim_silence(&a2) else { continue };
+                let expect = other.file_name().and_then(|n| n.to_str()).unwrap_or("").get(..2).unwrap_or("").to_string();
+                let got = whisper.detect_language(&model, &sp)?;
+                if got.map(|(l, _)| l) == Some(expect.as_str()) {
+                    ok += 1;
+                }
+                worst = worst.min(got.map(|(_, p)| p).unwrap_or(0.0));
+            }
+            println!("  probe after window ≈{window}: {ok}/{} correct, lowest p {worst:.2}", wavs.len());
+        }
         rows.push(Row {
             file,
             secs,

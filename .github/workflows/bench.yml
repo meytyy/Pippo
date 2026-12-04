@@ -30,9 +30,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        include:
+          - { name: windows-cpu, os: windows-latest, features: "" }
+          # Release Windows build: Vulkan, falls back to the CPU (the runner has no
+          # GPU and, with install_runtime off, not even the Vulkan loader).
+          - { name: windows-vulkan, os: windows-latest, features: "--features vulkan" }
+          - { name: macos-metal, os: macos-latest, features: "" }
+    name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -41,33 +47,52 @@ jobs:
       - run: npm ci && npm run build
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: src-tauri, key: bench-v2 }
+        with: { workspaces: src-tauri, key: "bench-v3-${{ matrix.name }}" }
       - name: Windows build env (libclang, optimised ggml)
         if: runner.os == 'Windows'
         shell: bash
         run: .github/windows-env.sh
+      - name: Vulkan SDK (headers + glslc for ggml's shaders)
+        if: matrix.name == 'windows-vulkan'
+        uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          install_runtime: false
+          cache: true
+          stripdown: true
 
       - name: Models (cached)
         id: models
         uses: actions/cache@v4
         with:
           path: models
-          key: whisper-models-v1-base-small-turbo
+          key: whisper-models-v3
       - name: Download models
         if: steps.models.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p models
-          for f in ggml-base.bin ggml-small.bin ggml-large-v3-turbo-q5_0.bin; do
+          for f in ggml-base-q5_1.bin ggml-small-q5_1.bin ggml-small.bin ggml-large-v3-turbo-q5_0.bin; do
             curl -fsSL --retry 3 -o "models/$f" "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$f"
           done
           ls -la models
 
+      # pwsh on Windows: Git Bash's /usr/bin/link.exe can shadow MSVC's linker.
       - name: Build bench (release profile, same flags as the app)
         working-directory: src-tauri
+        shell: pwsh
+        run: cargo build --release --bin bench ${{ matrix.features }}
+
+      - name: vulkan-1.dll must not be a load-time import
+        if: matrix.name == 'windows-vulkan'
         shell: bash
-        run: cargo build --release --bin bench
+        run: |
+          imports=$("C:/Program Files/LLVM/bin/llvm-objdump.exe" -p src-tauri/target/release/bench.exe | grep -i "DLL Name")
+          echo "$imports"
+          if echo "$imports" | grep -qi vulkan; then
+            echo "::error::bench.exe imports vulkan-1.dll: Pippo would not start on machines without a Vulkan driver"
+            exit 1
+          fi
 
       - name: Run bench
         shell: bash
@@ -78,13 +103,16 @@ jobs:
           set -uo pipefail
           exe=src-tauri/target/release/bench
           {
-            echo "## ${{ runner.os }} ($(uname -m))"
+            echo "## ${{ matrix.name }}"
             echo
           } >> "$GITHUB_STEP_SUMMARY"
           status=0
-          for m in ggml-base.bin ggml-small.bin ggml-large-v3-turbo-q5_0.bin; do
+          models="ggml-base-q5_1.bin ggml-small-q5_1.bin ggml-large-v3-turbo-q5_0.bin"
+          # f16 small once more, to separate the /O2 fix from quantisation.
+          [ "${{ matrix.name }}" = windows-cpu ] && models="$models ggml-small.bin"
+          for m in $models; do
             echo "::group::$m"
-            BENCH_SUMMARY="$GITHUB_STEP_SUMMARY" "$exe" bench "models/$m" || { echo "::error::bench failed for $m"; status=1; }
+            BENCH_VARIANT="${{ matrix.name }}" BENCH_SUMMARY="$GITHUB_STEP_SUMMARY" "$exe" bench "models/$m" || { echo "::error::bench failed for $m"; status=1; }
             echo "::endgroup::"
           done
           exit $status

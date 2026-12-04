@@ -48,6 +48,11 @@ pub struct Settings {
     pub microphone: Option<String>,
     pub engine: EngineKind,
     pub model: ModelId,
+    /// The model follows the hardware recommendation (Pippo downloads and switches
+    /// to it by itself). Cleared once the user picks a model.
+    pub model_auto: bool,
+    /// Run whisper.cpp on the GPU when this build and machine have one.
+    pub use_gpu: bool,
     /// `"auto"` or an ISO-639-1 code.
     pub language: String,
     /// Extra vocabulary / style hint fed to Whisper as the initial prompt.
@@ -78,6 +83,8 @@ impl Default for Settings {
             microphone: None,
             engine: EngineKind::Local,
             model: ModelId::recommended(),
+            model_auto: true,
+            use_gpu: true,
             language: "auto".into(),
             prompt: String::new(),
             api_base_url: "https://api.openai.com/v1".into(),

@@ -18,14 +18,17 @@ pub mod updater;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::{
     audio::Recorder,
     controller::Phase,
     paste::FocusTarget,
     settings::SettingsStore,
-    transcribe::{local::LocalWhisper, models::ModelManager},
+    transcribe::{
+        local::LocalWhisper,
+        models::{ModelId, ModelManager},
+    },
 };
 
 /// `None` while running, then the detected language (if any).
@@ -100,25 +103,94 @@ fn warm_up_model(app: &AppHandle) {
     });
 }
 
-/// Writes backend / CPU-feature / thread / model info to the log, so a log from a
-/// slow machine says why it is slow. Off the main thread: GPU enumeration
-/// (Vulkan especially) can take a moment.
-fn log_system_report(s: &settings::Settings, models: &ModelManager) {
-    let engine = s.engine;
-    let model = s.model;
-    let model_path = models.path(model);
-    let downloaded = models.is_downloaded(model);
+/// Logs hardware / threads / model (so a log from a slow machine says why), then,
+/// if the model follows the recommendation, switches to the best model for this
+/// hardware, downloading it in the background first if needed. Also replaces a
+/// legacy unquantised download of the current model with the quantised file.
+///
+/// Off the main thread; nothing here initialises ggml or a GPU driver.
+fn startup_report_and_auto_model(app: &AppHandle) {
+    let app = app.clone();
     std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        let s = state.settings.get();
+        let hw = diag::Hardware::detect();
+        hw.log(LocalWhisper::threads());
+        let rec = ModelId::recommended_for(&hw);
         tracing::info!(
-            "engine {engine:?}, model {:?} ({}, {})",
-            model,
-            model_path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
-            if downloaded { "downloaded" } else { "not downloaded" }
+            "engine {:?}, model {:?} ({}, {}), auto {}, recommended {:?}, gpu setting {}",
+            s.engine,
+            s.model,
+            state.models.path(s.model).file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+            if state.models.is_downloaded(s.model) { "downloaded" } else { "not downloaded" },
+            s.model_auto,
+            rec,
+            s.use_gpu
         );
-        diag::SystemReport::collect(LocalWhisper::threads()).log();
-        let mem = diag::memory();
-        tracing::info!("memory at startup: {:.0} MB", diag::mb(mem.current));
+        tracing::info!("memory at startup: {:.0} MB", diag::mb(diag::memory().current));
+        // Before onboarding the user downloads the model there.
+        if s.engine != settings::EngineKind::Local || !s.onboarding_done {
+            return;
+        }
+        let switch_to = (s.model_auto && rec != s.model).then_some(rec);
+        if let Some(id) = switch_to.filter(|id| state.models.is_downloaded(*id)) {
+            select_model(&app, id);
+        }
+        let current = state.settings.get().model;
+        let mut fetch = Vec::new();
+        if let Some(id) = switch_to.filter(|id| !state.models.is_downloaded(*id)) {
+            fetch.push(id);
+        }
+        if state.models.needs_upgrade(current) {
+            fetch.push(current);
+        }
+        if fetch.is_empty() {
+            return;
+        }
+        tauri::async_runtime::spawn(async move {
+            for id in fetch {
+                let state = app.state::<AppState>();
+                let emitter = app.clone();
+                tracing::info!("background download of {id:?}");
+                let res = state
+                    .models
+                    .download(id, move |p| {
+                        let _ = emitter.emit("pippo://download", p);
+                    })
+                    .await;
+                match res {
+                    Ok(()) => {
+                        state.models.remove_legacy(id);
+                        let s = state.settings.get();
+                        if s.model_auto && s.model != id && ModelId::recommended() == id {
+                            select_model(&app, id);
+                        } else if s.model == id {
+                            // Same model, new file: load it next time.
+                            state.whisper.unload();
+                        }
+                    }
+                    Err(e) => tracing::warn!("background download of {id:?}: {e:#}"),
+                }
+            }
+        });
     });
+}
+
+/// Switches the active model (keeping `model_auto`) and tells the UI.
+fn select_model(app: &AppHandle, id: ModelId) {
+    let state = app.state::<AppState>();
+    if *state.phase.lock() != Phase::Idle {
+        // Never swap the model under a running dictation; next launch will do it.
+        return;
+    }
+    match state.settings.update(|s| s.model = id) {
+        Ok(saved) => {
+            tracing::info!("model switched to {id:?} (recommended for this hardware)");
+            state.whisper.unload();
+            let _ = app.emit("pippo://settings", &saved);
+        }
+        Err(e) => tracing::warn!("switch model: {e:#}"),
+    }
 }
 
 const SETTINGS_LABEL: &str = "settings";
@@ -207,7 +279,11 @@ pub fn run() {
             app.manage(AppState {
                 settings: store,
                 recorder: Recorder::default(),
-                whisper: Arc::new(LocalWhisper::default()),
+                whisper: {
+                    let w = LocalWhisper::default();
+                    w.set_use_gpu(s.use_gpu);
+                    Arc::new(w)
+                },
                 models: ModelManager::new(data_dir.join("models")),
                 phase: Mutex::new(Phase::Idle),
                 focus: Mutex::new(None),
@@ -233,7 +309,7 @@ pub fn run() {
                 tracing::error!("tray: {e:#}");
             }
             controller::spawn(handle.clone());
-            log_system_report(&s, &app.state::<AppState>().models);
+            startup_report_and_auto_model(&handle);
             warm_up_model(&handle);
             updater::spawn_checker(&handle);
             if let Err(e) = hotkey::apply(&handle, &s.hotkey) {

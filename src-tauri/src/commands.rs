@@ -49,13 +49,18 @@ pub fn get_state(state: State<'_, AppState>) -> AppInfo {
 #[tauri::command]
 pub fn update_settings(app: AppHandle, state: State<'_, AppState>, patch: Value) -> CmdResult<Settings> {
     let before = state.settings.get();
+    let patch_sets_model_auto = patch.get("modelAuto").is_some();
     let mut merged = serde_json::to_value(&before).map_err(err)?;
     if let (Value::Object(dst), Value::Object(src)) = (&mut merged, patch) {
         for (k, v) in src {
             dst.insert(k, v);
         }
     }
-    let next: Settings = serde_json::from_value(merged).map_err(|e| format!("неверные настройки: {e}"))?;
+    let mut next: Settings = serde_json::from_value(merged).map_err(|e| format!("неверные настройки: {e}"))?;
+    if next.model != before.model && !patch_sets_model_auto {
+        // An explicit choice: stop following the hardware recommendation.
+        next.model_auto = false;
+    }
 
     if next.hotkey != before.hotkey {
         hotkey::apply(&app, &next.hotkey).map_err(err)?;
@@ -63,7 +68,8 @@ pub fn update_settings(app: AppHandle, state: State<'_, AppState>, patch: Value)
     if next.autostart != before.autostart {
         apply_autostart(&app, next.autostart);
     }
-    if next.model != before.model || next.engine != before.engine {
+    state.whisper.set_use_gpu(next.use_gpu);
+    if next.model != before.model || next.engine != before.engine || next.use_gpu != before.use_gpu {
         // Free the old model right away instead of waiting for the idle timer.
         state.whisper.unload();
     }

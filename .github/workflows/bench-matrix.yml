@@ -1,8 +1,8 @@
 name: bench-matrix
 
-# Diagnostic: which whisper.cpp build setting makes CPU inference on Windows slow.
-# Each job builds `bench` one way and runs base (all clips) and small (two clips),
-# plus runtime variants (no flash attention, threads = physical cores).
+# Diagnostic: which whisper.cpp build setting is fastest for CPU inference on
+# Windows. Each job builds `bench` one way and runs base (all clips) and small
+# (two clips), plus runtime variants (logical-core threads, no flash attention).
 on:
   push:
     branches: ["perf/**"]
@@ -28,33 +28,23 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: msvc-Os            # = current release
+          - name: msvc-O2            # release build after the fix
             compiler: msvc
-            opt: s
             features: ""
-          - name: msvc-O3
+          - name: msvc-O2-openmp
             compiler: msvc
-            opt: "3"
-            features: ""
-          - name: msvc-Os-openmp
-            compiler: msvc
-            opt: s
             features: "--features openmp"
-          - name: clangcl-Os
+          - name: clangcl
             compiler: clang
-            opt: s
             features: ""
-          - name: clangcl-O3-openmp
+          - name: clangcl-openmp
             compiler: clang
-            opt: "3"
             features: "--features openmp"
     name: ${{ matrix.name }}
     runs-on: windows-latest
     timeout-minutes: 120
     env:
-      CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ matrix.opt }}
       BENCH_VARIANT: ${{ matrix.name }}
-      LIBCLANG_PATH: C:\Program Files\LLVM\bin
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -62,38 +52,40 @@ jobs:
       - run: npm ci && npm run build
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: src-tauri, key: "matrix-${{ matrix.name }}" }
+        with: { workspaces: src-tauri, key: "matrix2-${{ matrix.name }}" }
+      - name: Windows build env
+        shell: bash
+        run: .github/windows-env.sh
       - name: clang-cl + Ninja toolchain
         if: matrix.compiler == 'clang'
         uses: ilammy/msvc-dev-cmd@v1
       - name: clang-cl env
         if: matrix.compiler == 'clang'
-        shell: bash
+        shell: pwsh
         run: |
-          choco install ninja -y --no-progress > /dev/null
-          {
-            echo "CMAKE_GENERATOR=Ninja"
-            echo "CC=clang-cl"
-            echo "CXX=clang-cl"
-          } >> "$GITHUB_ENV"
+          choco install ninja -y --no-progress | Out-Null
+          "CMAKE_GENERATOR=Ninja" >> $env:GITHUB_ENV
+          "CC=clang-cl" >> $env:GITHUB_ENV
+          "CXX=clang-cl" >> $env:GITHUB_ENV
       - name: Models (cached)
         id: models
         uses: actions/cache@v4
         with:
           path: models
-          key: whisper-models-v1-base-small-turbo
+          key: whisper-models-v2
       - name: Download models
         if: steps.models.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p models
-          for f in ggml-base.bin ggml-small.bin ggml-large-v3-turbo-q5_0.bin; do
+          for f in ggml-base-q5_1.bin ggml-small-q5_1.bin ggml-large-v3-turbo-q5_0.bin; do
             curl -fsSL --retry 3 -o "models/$f" "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$f"
           done
+      # pwsh, not Git Bash: Git's /usr/bin/link.exe would shadow MSVC's linker.
       - name: Build bench
         working-directory: src-tauri
-        shell: bash
+        shell: pwsh
         run: cargo build --release --bin bench ${{ matrix.features }}
       - name: Run
         shell: bash
@@ -104,8 +96,9 @@ jobs:
           mkdir -p sub && cp bench/ru_05.* bench/en_15.* sub/
           echo "## ${{ matrix.name }}" >> "$GITHUB_STEP_SUMMARY"
           export BENCH_SUMMARY="$GITHUB_STEP_SUMMARY"
-          "$exe" bench models/ggml-base.bin
-          BENCH_VARIANT="${{ matrix.name }} · threads 2" PIPPO_THREADS=2 "$exe" sub models/ggml-base.bin
-          BENCH_VARIANT="${{ matrix.name }}" PIPPO_NO_FLASH=1 "$exe" sub models/ggml-base.bin
-          "$exe" sub models/ggml-small.bin
+          "$exe" bench models/ggml-base-q5_1.bin
+          BENCH_VARIANT="${{ matrix.name }} · threads = logical" PIPPO_THREADS=4 "$exe" sub models/ggml-base-q5_1.bin
+          BENCH_VARIANT="${{ matrix.name }}" PIPPO_NO_FLASH=1 "$exe" sub models/ggml-base-q5_1.bin
+          "$exe" bench models/ggml-small-q5_1.bin
+          "$exe" sub models/ggml-large-v3-turbo-q5_0.bin
           true

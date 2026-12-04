@@ -2,7 +2,10 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -12,6 +15,8 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::diag::{GpuKind, Hardware};
 
 const HF_BASE: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
 
@@ -30,6 +35,9 @@ pub struct ModelSpec {
     pub file: &'static str,
     pub size: u64,
     pub sha256: &'static str,
+    /// File an older Pippo downloaded for this id (unquantised). Still used if it
+    /// is all that is on disk, until [`file`](Self::file) has been downloaded.
+    pub legacy_file: Option<&'static str>,
     pub label: &'static str,
     pub description: &'static str,
 }
@@ -37,27 +45,30 @@ pub struct ModelSpec {
 pub const MODELS: &[ModelSpec] = &[
     ModelSpec {
         id: ModelId::Base,
-        file: "ggml-base.bin",
-        size: 147_951_465,
-        sha256: "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
+        file: "ggml-base-q5_1.bin",
+        size: 59_707_625,
+        sha256: "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
+        legacy_file: Some("ggml-base.bin"),
         label: "Base",
-        description: "Самая быстрая, подходит для слабых машин",
+        description: "Самая быстрая и лёгкая, для слабых машин",
     },
     ModelSpec {
         id: ModelId::Small,
-        file: "ggml-small.bin",
-        size: 487_601_967,
-        sha256: "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+        file: "ggml-small-q5_1.bin",
+        size: 190_085_487,
+        sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+        legacy_file: Some("ggml-small.bin"),
         label: "Small",
-        description: "Баланс скорости и качества",
+        description: "Баланс скорости и качества, лучший выбор без видеокарты",
     },
     ModelSpec {
         id: ModelId::LargeV3Turbo,
         file: "ggml-large-v3-turbo-q5_0.bin",
         size: 574_041_195,
         sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+        legacy_file: None,
         label: "Large v3 Turbo",
-        description: "Лучшее качество, русский и английский вперемешку",
+        description: "Лучшее качество, русский и английский вперемешку. Нужна видеокарта",
     },
 ];
 
@@ -67,69 +78,30 @@ impl ModelId {
         MODELS.iter().find(|m| m.id == self).unwrap_or(&MODELS[0])
     }
 
-    /// `large-v3-turbo` when the machine can run it fast, otherwise `small`.
-    pub fn recommended() -> Self {
-        let ram_gb = total_ram_bytes() / (1024 * 1024 * 1024);
-        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-        let fast_gpu = cfg!(all(target_os = "macos", target_arch = "aarch64"))
-            || cfg!(any(feature = "cuda", feature = "vulkan"));
-        // GPU with 8 GB+, or a strong CPU (turbo on CPU needs many cores to feel fast).
-        if (fast_gpu && ram_gb >= 8) || (ram_gb >= 16 && cores >= 12) {
-            ModelId::LargeV3Turbo
-        } else {
-            ModelId::Small
+    /// Best model for this machine:
+    /// - a GPU whisper.cpp can use (Apple Silicon with 8 GB+, or a discrete card
+    ///   with 3 GB+ VRAM) → large-v3-turbo;
+    /// - an integrated GPU, or a CPU with 4+ physical cores and 8 GB+ RAM → small q5;
+    /// - otherwise base q5.
+    ///
+    /// large-v3-turbo on a CPU takes several seconds per phrase even when ggml is
+    /// built right, so it is never recommended without a GPU.
+    pub fn recommended_for(hw: &Hardware) -> Self {
+        let ram_gb = hw.ram / (1 << 30);
+        match hw.usable_gpu().map(|g| (g.kind, g.vram)) {
+            Some((GpuKind::AppleSilicon, _)) if ram_gb >= 8 => ModelId::LargeV3Turbo,
+            Some((GpuKind::Discrete, vram)) if vram >= 3 << 30 => ModelId::LargeV3Turbo,
+            Some(_) => ModelId::Small,
+            None if hw.physical_cores >= 4 && ram_gb >= 8 => ModelId::Small,
+            None => ModelId::Base,
         }
     }
-}
 
-#[cfg(target_os = "macos")]
-fn total_ram_bytes() -> u64 {
-    extern "C" {
-        fn sysctlbyname(
-            name: *const std::ffi::c_char,
-            oldp: *mut std::ffi::c_void,
-            oldlenp: *mut usize,
-            newp: *mut std::ffi::c_void,
-            newlen: usize,
-        ) -> std::ffi::c_int;
+    /// [`recommended_for`](Self::recommended_for) this machine (detected once).
+    pub fn recommended() -> Self {
+        static REC: OnceLock<ModelId> = OnceLock::new();
+        *REC.get_or_init(|| Self::recommended_for(&Hardware::detect()))
     }
-    let mut value: u64 = 0;
-    let mut len = std::mem::size_of::<u64>();
-    // SAFETY: valid NUL-terminated name, output buffer sized for u64.
-    let rc = unsafe {
-        sysctlbyname(
-            c"hw.memsize".as_ptr(),
-            (&mut value as *mut u64).cast(),
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc == 0 {
-        value
-    } else {
-        8 << 30
-    }
-}
-
-#[cfg(windows)]
-fn total_ram_bytes() -> u64 {
-    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut st = MEMORYSTATUSEX {
-        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: struct initialised with the correct dwLength.
-    if unsafe { GlobalMemoryStatusEx(&mut st) }.is_ok() {
-        st.ullTotalPhys
-    } else {
-        8 << 30
-    }
-}
-
-#[cfg(not(any(target_os = "macos", windows)))]
-fn total_ram_bytes() -> u64 {
-    8 << 30
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -169,14 +141,51 @@ impl ModelManager {
         }
     }
 
+    /// File to load for `id`: the current one, else a legacy download.
     pub fn path(&self, id: ModelId) -> PathBuf {
+        if !self.has_current(id) {
+            if let Some(legacy) = self.legacy_path(id) {
+                return legacy;
+            }
+        }
+        self.current_path(id)
+    }
+
+    fn current_path(&self, id: ModelId) -> PathBuf {
         self.dir.join(id.spec().file)
     }
 
-    pub fn is_downloaded(&self, id: ModelId) -> bool {
-        std::fs::metadata(self.path(id))
+    fn has_current(&self, id: ModelId) -> bool {
+        std::fs::metadata(self.current_path(id))
             .map(|m| m.len() == id.spec().size)
             .unwrap_or(false)
+    }
+
+    /// An older, unquantised download of `id` that is still on disk.
+    pub fn legacy_path(&self, id: ModelId) -> Option<PathBuf> {
+        let p = self.dir.join(id.spec().legacy_file?);
+        std::fs::metadata(&p).is_ok_and(|m| m.len() > 0).then_some(p)
+    }
+
+    /// Only the legacy file of `id` is on disk: the current one should be fetched.
+    pub fn needs_upgrade(&self, id: ModelId) -> bool {
+        !self.has_current(id) && self.legacy_path(id).is_some()
+    }
+
+    /// Deletes the legacy file of `id` once the current one is in place.
+    pub fn remove_legacy(&self, id: ModelId) {
+        if self.has_current(id) {
+            if let Some(p) = self.legacy_path(id) {
+                match std::fs::remove_file(&p) {
+                    Ok(()) => tracing::info!("removed legacy model {}", p.display()),
+                    Err(e) => tracing::warn!("remove legacy model: {e}"),
+                }
+            }
+        }
+    }
+
+    pub fn is_downloaded(&self, id: ModelId) -> bool {
+        self.has_current(id) || self.legacy_path(id).is_some()
     }
 
     pub fn list(&self) -> Vec<ModelInfo> {
@@ -203,11 +212,14 @@ impl ModelManager {
     }
 
     pub fn delete(&self, id: ModelId) -> anyhow::Result<()> {
-        let p = self.path(id);
+        let p = self.current_path(id);
         if p.exists() {
             std::fs::remove_file(&p).context("delete model")?;
         }
         let _ = std::fs::remove_file(part_path(&p));
+        if let Some(legacy) = self.legacy_path(id) {
+            std::fs::remove_file(&legacy).context("delete model")?;
+        }
         Ok(())
     }
 
@@ -256,7 +268,7 @@ impl ModelManager {
     {
         let spec = id.spec();
         tokio::fs::create_dir_all(&self.dir).await.context("create models dir")?;
-        let final_path = self.path(id);
+        let final_path = self.current_path(id);
         let part = part_path(&final_path);
 
         // Resume: hash what we already have so the final digest covers the whole file.

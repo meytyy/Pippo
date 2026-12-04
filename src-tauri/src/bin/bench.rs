@@ -131,7 +131,7 @@ fn main() -> anyhow::Result<()> {
     let variant = format!(
         "openmp {} · flash_attn {} · {}",
         if cfg!(feature = "openmp") { "on" } else { "off" },
-        if std::env::var_os("PIPPO_NO_FLASH").is_some() { "off" } else { "on" },
+        if std::env::var_os("PIPPO_NO_FLASH").is_some() || report.backend.starts_with("CPU") { "off" } else { "on" },
         std::env::var("BENCH_VARIANT").unwrap_or_else(|_| "local build".into())
     );
     println!("variant:  {variant}");

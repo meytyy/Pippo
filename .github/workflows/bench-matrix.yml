@@ -28,18 +28,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: msvc-O2            # release build after the fix
+          - name: msvc-O2            # release build (Ninja + cl)
             compiler: msvc
             features: ""
-          - name: msvc-O2-openmp
-            compiler: msvc
-            features: "--features openmp"
           - name: clangcl
             compiler: clang
             features: ""
-          - name: clangcl-openmp
-            compiler: clang
-            features: "--features openmp"
     name: ${{ matrix.name }}
     runs-on: windows-latest
     timeout-minutes: 120
@@ -52,21 +46,11 @@ jobs:
       - run: npm ci && npm run build
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: src-tauri, key: "matrix2-${{ matrix.name }}" }
-      - name: Windows build env
-        shell: bash
-        run: .github/windows-env.sh
-      - name: clang-cl + Ninja toolchain
-        if: matrix.compiler == 'clang'
-        uses: ilammy/msvc-dev-cmd@v1
-      - name: clang-cl env
-        if: matrix.compiler == 'clang'
-        shell: pwsh
-        run: |
-          choco install ninja -y --no-progress | Out-Null
-          "CMAKE_GENERATOR=Ninja" >> $env:GITHUB_ENV
-          "CC=clang-cl" >> $env:GITHUB_ENV
-          "CXX=clang-cl" >> $env:GITHUB_ENV
+        with: { workspaces: src-tauri, key: "matrix3-${{ matrix.name }}" }
+      - name: Windows toolchain
+        uses: ./.github/actions/windows-toolchain
+        with:
+          compiler: ${{ matrix.compiler == 'clang' && 'clang-cl' || 'msvc' }}
       - name: Models (cached)
         id: models
         uses: actions/cache@v4

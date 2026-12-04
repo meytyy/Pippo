@@ -129,7 +129,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with: { targets: "${{ matrix.rust_targets }}" }
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: src-tauri, key: "${{ matrix.platform }}-release-v2" }
+        with: { workspaces: src-tauri, key: "${{ matrix.platform }}-release-v3" }
 
       - name: Signing setup
         shell: bash
@@ -145,19 +145,10 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: .github/signing-env.sh
 
-      - name: Windows build env (libclang, optimised ggml)
+      - name: Windows toolchain (MSVC + Ninja, optimised ggml, Vulkan SDK)
         if: runner.os == 'Windows'
-        shell: bash
-        # Only on Windows: these values would break the macOS build.
-        run: .github/windows-env.sh
-
-      - name: Vulkan SDK (headers + glslc for ggml's shaders)
-        if: runner.os == 'Windows'
-        uses: jakoch/install-vulkan-sdk-action@v1
-        with:
-          install_runtime: false
-          cache: true
-          stripdown: true
+        uses: ./.github/actions/windows-toolchain
+        with: { vulkan: "true" }
 
       - uses: tauri-apps/tauri-action@v1
         env:

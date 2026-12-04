@@ -95,6 +95,8 @@ pub struct GgmlDevices {
     /// First GPU ggml knows about (what whisper.cpp picks), else "CPU".
     pub backend: String,
     pub devices: Vec<String>,
+    /// ggml has a GPU device (whether or not it is used).
+    pub has_gpu: bool,
 }
 
 /// Enumerates ggml devices. Initialises every compiled-in backend (Metal device,
@@ -125,12 +127,13 @@ pub fn ggml_devices(use_gpu: bool) -> GgmlDevices {
             devices.push(format!("{kind_str}: {name} ({desc})"));
         }
     }
+    let has_gpu = gpu.is_some();
     let backend = match gpu {
         Some(g) if use_gpu => g,
         Some(_) => "CPU (GPU off)".into(),
         None => "CPU".into(),
     };
-    GgmlDevices { backend, devices }
+    GgmlDevices { backend, devices, has_gpu }
 }
 
 /// The full report printed by `bench`.

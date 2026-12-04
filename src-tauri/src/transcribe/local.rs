@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Once,
+        Arc, OnceLock,
     },
     time::Instant,
 };
@@ -83,13 +83,16 @@ impl LocalWhisper {
         *slot = None; // free the previous model first
         let started = Instant::now();
         let path_str = path.to_str().ok_or_else(|| anyhow!("bad model path"))?;
-        let gpu = self.use_gpu();
-        static DEVICES: Once = Once::new();
-        DEVICES.call_once(|| {
-            // ggml backends are initialised by the load anyway: say which one is used.
-            let d = crate::diag::ggml_devices(gpu);
+        // ggml's backends are initialised by the load anyway: enumerate them once,
+        // log which one is used, and only count on a GPU that actually exists
+        // (a Vulkan build on a machine without a GPU/driver runs on the CPU).
+        static HAS_GPU: OnceLock<bool> = OnceLock::new();
+        let has_gpu = *HAS_GPU.get_or_init(|| {
+            let d = crate::diag::ggml_devices(self.use_gpu());
             tracing::info!("whisper backend: {} | devices: [{}]", d.backend, d.devices.join("; "));
+            d.has_gpu
         });
+        let gpu = self.use_gpu() && has_gpu;
         let (ctx, state) = match Self::create(path_str, gpu) {
             Ok(v) => v,
             // A broken GPU driver must not make Pippo unusable: retry on the CPU.
@@ -114,9 +117,12 @@ impl LocalWhisper {
 
     fn create(path: &str, gpu: bool) -> anyhow::Result<(WhisperContext, WhisperState)> {
         let mut params = WhisperContextParameters::default();
+        // Flash attention helps on the GPU (turbo on Metal, 30 s: 2.0 vs 2.3-2.7 s) but
+        // slows ggml's CPU backend down (small q5 on CPU, 30 s: 2.7 vs 1.7 s on an M2;
+        // 2.3 vs 1.8 s on a Windows runner), so it follows the backend.
         params
             .use_gpu(gpu)
-            .flash_attn(std::env::var_os("PIPPO_NO_FLASH").is_none());
+            .flash_attn(gpu && std::env::var_os("PIPPO_NO_FLASH").is_none());
         let ctx = WhisperContext::new_with_params(path, params).map_err(|e| anyhow!("не удалось загрузить модель: {e}"))?;
         let state = ctx.create_state().map_err(|e| anyhow!("whisper state: {e}"))?;
         Ok((ctx, state))

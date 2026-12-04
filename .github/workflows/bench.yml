@@ -47,18 +47,12 @@ jobs:
       - run: npm ci && npm run build
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: src-tauri, key: "bench-v3-${{ matrix.name }}" }
-      - name: Windows build env (libclang, optimised ggml)
+        with: { workspaces: src-tauri, key: "bench-v4-${{ matrix.name }}" }
+      - name: Windows toolchain (MSVC + Ninja, optimised ggml, Vulkan SDK)
         if: runner.os == 'Windows'
-        shell: bash
-        run: .github/windows-env.sh
-      - name: Vulkan SDK (headers + glslc for ggml's shaders)
-        if: matrix.name == 'windows-vulkan'
-        uses: jakoch/install-vulkan-sdk-action@v1
+        uses: ./.github/actions/windows-toolchain
         with:
-          install_runtime: false
-          cache: true
-          stripdown: true
+          vulkan: ${{ matrix.name == 'windows-vulkan' }}
 
       - name: Models (cached)
         id: models

@@ -63,4 +63,7 @@ jobs:
         shell: pwsh
         run: |
           "## Windows memory: this branch" >> $env:GITHUB_STEP_SUMMARY
-          ./scripts/measure-ram.ps1 -Exe "src-tauri\target\release\pippo.exe" -Label "${{ github.ref_name }}" -Summary $env:GITHUB_STEP_SUMMARY
+          ./scripts/measure-ram.ps1 -Exe "src-tauri\target\release\pippo.exe" -Label "branch" -Summary $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: overlay-screenshot, path: screenshots/, if-no-files-found: ignore }

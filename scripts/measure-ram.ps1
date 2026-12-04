@@ -50,6 +50,27 @@ $p = Start-Process -FilePath $Exe -PassThru
 Start-Sleep -Seconds 20
 Measure-Scenario "idle (tray, no window)" $p.Id
 
+# The hotkey (Ctrl+Shift+Space, the Windows default) shows the recording overlay; a CI runner has no microphone,
+# so it switches to the error state (with its message). Screenshot it.
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public static class K {
+  [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+  public static void Hotkey() { keybd_event(0x11,0,0,UIntPtr.Zero); keybd_event(0x10,0,0,UIntPtr.Zero); keybd_event(0x20,0,0,UIntPtr.Zero); keybd_event(0x20,0,2,UIntPtr.Zero); keybd_event(0x10,0,2,UIntPtr.Zero); keybd_event(0x11,0,2,UIntPtr.Zero); }
+}
+"@
+[K]::Hotkey()
+Start-Sleep -Milliseconds 900
+$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+New-Item -ItemType Directory -Force screenshots | Out-Null
+$bmp.Save((Join-Path (Resolve-Path screenshots) "overlay-$Label.png"))
+Measure-Scenario "overlay on screen" $p.Id
+Start-Sleep -Seconds 4
+
 # Second launch: the single-instance plugin opens the settings window in the first.
 Start-Process -FilePath $Exe | Out-Null
 Start-Sleep -Seconds 12

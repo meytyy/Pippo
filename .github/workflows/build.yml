@@ -93,17 +93,18 @@ jobs:
       - run: npm ci
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: src-tauri }
+        with: { workspaces: src-tauri, key: windows-v2 }
       - name: Signing setup
         shell: bash
         env:
           UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           UPDATER_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: .github/signing-env.sh
+      - name: Windows build env (libclang, optimised ggml)
+        shell: bash
+        run: .github/windows-env.sh
       - name: Build .msi and NSIS installer (CPU)
         shell: bash
-        env:
-          LIBCLANG_PATH: C:\Program Files\LLVM\bin
         run: npx tauri build --bundles msi,nsis $TAURI_EXTRA
       - uses: actions/upload-artifact@v4
         with:

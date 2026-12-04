@@ -41,11 +41,11 @@ jobs:
       - run: npm ci && npm run build
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: src-tauri, key: bench }
-      - name: libclang for bindgen (Windows)
+        with: { workspaces: src-tauri, key: bench-v2 }
+      - name: Windows build env (libclang, optimised ggml)
         if: runner.os == 'Windows'
         shell: bash
-        run: echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+        run: .github/windows-env.sh
 
       - name: Models (cached)
         id: models

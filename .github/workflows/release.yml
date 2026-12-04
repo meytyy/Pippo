@@ -127,7 +127,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with: { targets: "${{ matrix.rust_targets }}" }
       - uses: Swatinem/rust-cache@v2
-        with: { workspaces: src-tauri, key: "${{ matrix.platform }}-release" }
+        with: { workspaces: src-tauri, key: "${{ matrix.platform }}-release-v2" }
 
       - name: Signing setup
         shell: bash
@@ -143,11 +143,11 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: .github/signing-env.sh
 
-      - name: libclang for bindgen (Windows)
+      - name: Windows build env (libclang, optimised ggml)
         if: runner.os == 'Windows'
         shell: bash
-        # Only on Windows: an empty LIBCLANG_PATH would break the lookup on macOS.
-        run: echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+        # Only on Windows: these values would break the macOS build.
+        run: .github/windows-env.sh
 
       - uses: tauri-apps/tauri-action@v1
         env:

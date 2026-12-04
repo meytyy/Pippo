@@ -82,8 +82,10 @@ openmp = ["whisper-rs/openmp"]
 
 [profile.release]
 codegen-units = 1
-lto = true
-opt-level = "s"
+lto = "fat"
+# Speed over size: resampling/DSP run on every dictation. (whisper.cpp's C/C++ side
+# gets its flags from cmake: Release, and on Windows see .github/windows-env.sh.)
+opt-level = 3
 panic = "unwind"
 strip = true
 

@@ -2,7 +2,7 @@ name: bench
 
 # Transcription latency / memory / quality on the CI runners, with the same
 # whisper.cpp build flags as the release. Results go to the job summary.
-#   cargo run --release --bin bench -- bench <model.bin>
+#   cargo run --release --features bench --bin bench -- bench <model.bin>
 on:
   push:
     branches: [main, "perf/**"]
@@ -75,18 +75,20 @@ jobs:
       - name: Build bench (release profile, same flags as the app)
         working-directory: src-tauri
         shell: pwsh
-        run: cargo build --release --bin bench ${{ matrix.features }}
+        run: cargo build --release --bin bench --features bench ${{ matrix.features }}
 
       - name: vulkan-1.dll must not be a load-time import
         if: matrix.name == 'windows-vulkan'
         shell: bash
         run: |
-          imports=$("C:/Program Files/LLVM/bin/llvm-objdump.exe" -p src-tauri/target/release/bench.exe | grep -i "DLL Name")
-          echo "$imports"
-          if echo "$imports" | grep -qi vulkan; then
-            echo "::error::bench.exe imports vulkan-1.dll: Pippo would not start on machines without a Vulkan driver"
+          imports=$("C:/Program Files/LLVM/bin/llvm-readobj.exe" --coff-imports src-tauri/target/release/bench.exe)
+          echo "$imports" | grep -E "^(Import|DelayImport) \{" -A1
+          if echo "$imports" | grep -A1 -E "^Import \{" | grep -qi vulkan; then
+            echo "::error::bench.exe imports vulkan-1.dll at load time: Pippo would not start on machines without a Vulkan driver"
             exit 1
           fi
+          echo "$imports" | grep -A1 -E "^DelayImport \{" | grep -qi vulkan && echo "vulkan-1.dll is delay-loaded"
+          ls -la C:/Windows/System32/vulkan-1.dll 2>/dev/null || echo "this runner has no vulkan-1.dll in System32 (the bench exercises the no-Vulkan fallback)"
 
       - name: Run bench
         shell: bash

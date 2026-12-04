@@ -3,7 +3,6 @@
   "identifier": "default",
   "description": "Overlay, settings and update windows: events + app commands only",
   "windows": [
-    "overlay",
     "settings",
     "update"
   ],

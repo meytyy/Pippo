@@ -1,6 +1,6 @@
 //! Offline benchmark of the transcription pipeline (no UI, no microphone).
 //!
-//!   cargo run --release --bin bench -- <wav | dir of wavs> <model.bin> [lang]
+//!   cargo run --release --features bench --bin bench -- <wav | dir of wavs> <model.bin> [lang]
 //!
 //! For every 16-bit PCM WAV: resample → VAD trim → local Whisper (the same code
 //! path as the app after the user stops recording). Prints model load time,
@@ -141,6 +141,10 @@ struct Row {
 fn ms(d: Duration) -> String {
     format!("{:.0} ms", d.as_secs_f64() * 1000.0)
 }
+
+#[cfg(all(windows, feature = "vulkan"))]
+#[path = "../delayload.rs"]
+mod delayload;
 
 fn main() -> anyhow::Result<()> {
     // BENCH_WORKER=1 runs the model in a worker process, like the app.

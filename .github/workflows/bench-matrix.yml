@@ -70,7 +70,7 @@ jobs:
       - name: Build bench
         working-directory: src-tauri
         shell: pwsh
-        run: cargo build --release --bin bench ${{ matrix.features }}
+        run: cargo build --release --bin bench --features bench ${{ matrix.features }}
       - name: Run
         shell: bash
         timeout-minutes: 90

@@ -20,6 +20,8 @@ path = "src/main.rs"
 [[bin]]
 name = "bench"
 path = "src/bin/bench.rs"
+# Opt-in so `tauri build` does not bundle it: `cargo run --release --features bench --bin bench`.
+required-features = ["bench"]
 
 [build-dependencies]
 tauri-build = { version = "2.5", features = [] }
@@ -52,14 +54,20 @@ sha2 = "0.10"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["sync", "time", "fs", "io-util", "macros", "rt"] }
 tauri-plugin-updater = "2"
+# Native recording overlay (no WebView): CPU rasteriser + font outlines for its message.
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "variable-fonts", "gvar-alloc"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 whisper-rs = { version = "0.16", features = ["metal"] }
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSData", "NSGeometry", "NSThread"] }
-objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSPanel", "NSResponder", "NSRunningApplication", "NSWorkspace", "NSSound", "NSApplication", "NSGraphics", "NSView"] }
+objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSPanel", "NSResponder", "NSRunningApplication", "NSWorkspace", "NSSound", "NSApplication", "NSGraphics", "NSView", "NSScreen", "NSEvent", "NSColor"] }
 block2 = "0.6"
 libc = "0.2"
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "objc2-core-foundation"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGImage", "CGColorSpace", "CGDataProvider"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -72,9 +80,20 @@ windows = { version = "0.62", features = [
   "Win32_System_Threading",
   "Win32_System_ProcessStatus",
   "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Gdi",
+  "Win32_System_LibraryLoader",
+  "Win32_Graphics_Dwm",
+  "Win32_UI_HiDpi",
+  "Win32_Security",
 ] }
 
+[dev-dependencies]
+# Overlay frame dumps in tests.
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd", "png-format"] }
+
 [features]
+# Builds the `bench` binary (whisper speed / memory benchmark).
+bench = []
 # GPU backends for whisper.cpp on Windows/Linux (macOS always uses Metal).
 cuda = ["whisper-rs/cuda"]
 vulkan = ["whisper-rs/vulkan"]

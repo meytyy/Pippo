@@ -41,17 +41,30 @@ cargo clippy --all-targets -- -D warnings
 
 # офлайн-замер без UI и микрофона: загрузка модели, «стоп → текст», RTF, пиковая
 # память, backend (CPU/Metal/Vulkan/CUDA), потоки, CPU-фичи ggml, WER/CER против bench/*.txt
-cargo run --release --bin bench -- ../bench ~/path/to/ggml-small.bin      # все WAV из bench/
-cargo run --release --bin bench -- ../bench/ru_05.wav model.bin ru        # один файл, язык явно
-PIPPO_FORCE_CPU=1 cargo run --release --bin bench -- ../bench model.bin  # без GPU
+cargo run --release --features bench --bin bench -- ../bench ~/path/to/ggml-small.bin      # все WAV из bench/
+cargo run --release --features bench --bin bench -- ../bench/ru_05.wav model.bin ru        # один файл, язык явно
+PIPPO_FORCE_CPU=1 cargo run --release --features bench --bin bench -- ../bench model.bin  # без GPU
 # BENCH_RUNS=N — прогонов на файл; BENCH_SUMMARY=file.md — дописать markdown-отчёт
+# BENCH_WORKER=1 — модель в отдельном процессе, как в приложении; BENCH_UNLOAD=1 — память
+# по циклам загрузка/распознавание/выгрузка; BENCH_PROBE=1 — точность раннего определения языка
+
+# кадры нативного оверлея в PNG ($TMPDIR/pippo-overlay-*.png) и время отрисовки кадра
+cargo test --release --lib overlay_frames -- --ignored
+cargo test --release --lib overlay_perf -- --ignored --nocapture
 ```
+
+Распознавание идёт в отдельном процессе (`pippo --whisper-worker`, см.
+`src/transcribe/worker.rs`): он запускается по хоткею и завершается при выгрузке модели
+(по умолчанию через 2 минуты простоя), так что вся память ggml/Metal/Vulkan возвращается ОС.
+Оверлей записи нативный (`src/overlay/`), без WebView; `ui/overlay.html` — эталон
+анимации для браузера (`?demo=sequence`).
 
 ### CI
 
 `.github/workflows/build.yml`: clippy + тесты → universal `.dmg` (macos‑latest) и `.msi` + NSIS
-(windows‑latest) как артефакты. Ручной запуск (`workflow_dispatch`) умеет дополнительно
-собрать Windows‑версию с Vulkan.
+(windows‑latest, с Vulkan: `vulkan-1.dll` подгружается отложенно, без драйвера Vulkan
+распознавание идёт на CPU) как артефакты. `bench.yml` — скорость/качество на Windows и
+macOS, `ram.yml` — память Pippo со всеми дочерними процессами на Windows (релиз против ветки).
 
 ## Выпуск версии и автообновление
 

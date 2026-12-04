@@ -1,32 +1,38 @@
 //! The recording overlay: a transparent, click-through, *non-activating* window
 //! at the bottom centre of the screen. It must never take keyboard focus, or the
 //! text would be pasted into the wrong place.
+//!
+//! Native, no WebView: the animation ([`scene`]) is rendered on the CPU by one
+//! thread, ~60 fps while visible and fully asleep while hidden, into a plain
+//! window: an NSPanel layer on macOS, a layered `WS_EX_NOACTIVATE` window on
+//! Windows.
 
 #[cfg(target_os = "macos")]
 mod macos;
+mod scene;
+mod text;
 #[cfg(windows)]
 mod windows;
 
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicU32, AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
+    time::{Duration, Instant},
 };
 
-use anyhow::Context;
+use parking_lot::Mutex;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
+use tauri::AppHandle;
 
-pub const LABEL: &str = "overlay";
+pub use scene::{HEIGHT, WIDTH};
 
-/// Window is bigger than the 280×64 pill to leave room for the neon glow.
-const WIDTH: f64 = 440.0;
-const HEIGHT: f64 = 180.0;
 /// Distance from the bottom of the usable screen area to the bottom of the pill.
-const BOTTOM_MARGIN: f64 = 80.0;
-/// Distance from the pill's bottom edge to the window's bottom edge (see overlay.css).
-const PILL_BOTTOM_INSET: f64 = 58.0;
-/// Must match the exit animation in overlay.ts.
-const EXIT_ANIMATION: Duration = Duration::from_millis(340);
+pub const BOTTOM_MARGIN: f64 = 80.0;
+/// Distance from the pill's bottom edge to the window's bottom edge.
+pub const PILL_BOTTOM_INSET: f64 = 58.0;
 
 static SHOW_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -40,112 +46,184 @@ pub enum Phase {
     Hidden,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct OverlayEvent {
-    pub phase: Phase,
-    pub message: Option<String>,
+enum Cmd {
+    Show(Phase),
+    Phase(Phase, Option<String>),
+    Hide,
 }
 
+/// A platform window the render thread draws into.
+trait Surface {
+    /// Positions the window at the bottom centre of the monitor under the mouse
+    /// cursor; returns that monitor's scale factor.
+    fn place(&mut self) -> f32;
+    fn show(&mut self);
+    /// Puts a premultiplied RGBA frame of WIDTH×HEIGHT × `scale` on screen.
+    fn present(&mut self, frame: &tiny_skia::Pixmap, scale: f32);
+    fn hide(&mut self);
+    /// Sleeps until [`Shared::wake`] (or forever); pumps window messages meanwhile.
+    fn wait(&mut self);
+    /// Waits for the next frame (vsync where available).
+    fn pace(&mut self, frame_started: Instant);
+}
+
+struct Shared {
+    cmds: Mutex<VecDeque<Cmd>>,
+    waker: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Latest mic level (f32 bits) and when it arrived (µs since `epoch`).
+    level: AtomicU32,
+    level_at: AtomicU64,
+    epoch: Instant,
+}
+
+impl Shared {
+    fn send(&self, cmd: Cmd) {
+        self.cmds.lock().push_back(cmd);
+        if let Some(wake) = self.waker.get() {
+            wake();
+        }
+    }
+}
+
+static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
+
+/// Creates the overlay window and its render thread. Call on the main thread.
 pub fn create(app: &AppHandle) -> anyhow::Result<()> {
-    let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("overlay.html".into()))
-        .title("Pippo")
-        .inner_size(WIDTH, HEIGHT)
-        .decorations(false)
-        .transparent(true)
-        .shadow(false)
-        .resizable(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .visible_on_all_workspaces(true)
-        .focused(false)
-        .focusable(false)
-        .visible(false)
-        .build()
-        .context("create overlay window")?;
-    window
-        .set_ignore_cursor_events(true)
-        .context("overlay click-through")?;
+    let shared = Arc::new(Shared {
+        cmds: Mutex::new(VecDeque::new()),
+        waker: OnceLock::new(),
+        level: AtomicU32::new(0),
+        level_at: AtomicU64::new(0),
+        epoch: Instant::now(),
+    });
+    let _ = SHARED.set(shared.clone());
 
     #[cfg(target_os = "macos")]
-    macos::make_panel(&window)?;
+    {
+        let surface = macos::Panel::create(app)?;
+        let thread = std::thread::Builder::new()
+            .name("overlay".into())
+            .spawn(move || run(surface, shared))?;
+        let t = thread.thread().clone();
+        if let Some(s) = SHARED.get() {
+            let _ = s.waker.set(Box::new(move || t.unpark()));
+            // A command sent before the waker existed must not be missed.
+            (s.waker.get().expect("waker"))();
+        }
+    }
     #[cfg(windows)]
-    windows::make_tool_window(&window)?;
+    {
+        let _ = app;
+        std::thread::Builder::new().name("overlay".into()).spawn(move || {
+            match windows::LayeredWindow::create(&shared) {
+                Ok(surface) => run(surface, shared),
+                Err(e) => tracing::error!("overlay window: {e:#}"),
+            }
+        })?;
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (app, shared);
+    }
     Ok(())
 }
 
-/// Moves the overlay to the bottom centre of the monitor under the mouse cursor.
-fn position(app: &AppHandle, window: &tauri::WebviewWindow) -> anyhow::Result<()> {
-    let monitor = app
-        .cursor_position()
-        .ok()
-        .and_then(|p| app.monitor_from_point(p.x, p.y).ok().flatten())
-        .or_else(|| app.primary_monitor().ok().flatten())
-        .context("no monitor")?;
-    let scale = monitor.scale_factor();
-    let area = monitor.work_area();
-    let w = (WIDTH * scale).round() as i32;
-    let h = (HEIGHT * scale).round() as i32;
-    let x = area.position.x + (area.size.width as i32 - w) / 2;
-    let pill_bottom = area.position.y + area.size.height as i32 - (BOTTOM_MARGIN * scale) as i32;
-    let y = pill_bottom + (PILL_BOTTOM_INSET * scale) as i32 - h;
-    window.set_size(PhysicalSize::new(w as u32, h as u32))?;
-    window.set_position(PhysicalPosition::new(x, y))?;
-    Ok(())
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+fn run(mut surface: impl Surface, shared: Arc<Shared>) {
+    let mut scene = scene::Scene::default();
+    let mut frame: Option<tiny_skia::Pixmap> = None;
+    let mut scale = 1.0f32;
+    let mut visible = false;
+    let mut last_level_at = 0u64;
+    let secs = |i: Instant| i.duration_since(shared.epoch).as_secs_f64();
+    loop {
+        if !visible {
+            // Nothing to animate: free the buffers and sleep until a command arrives.
+            frame = None;
+            scene.release();
+            while shared.cmds.lock().is_empty() {
+                surface.wait();
+            }
+        }
+        let started = Instant::now();
+        let now = secs(started);
+        let cmds: Vec<Cmd> = shared.cmds.lock().drain(..).collect();
+        for cmd in cmds {
+            match cmd {
+                Cmd::Show(phase) => {
+                    scale = surface.place();
+                    scene.set_phase(phase, None, now);
+                    if !visible {
+                        surface.show();
+                        visible = true;
+                    }
+                }
+                Cmd::Phase(phase, message) => scene.set_phase(phase, message, now),
+                Cmd::Hide => scene.set_phase(Phase::Hidden, None, now),
+            }
+        }
+        if !visible {
+            continue;
+        }
+        let at = shared.level_at.load(Ordering::Acquire);
+        if at != last_level_at {
+            last_level_at = at;
+            scene.set_level(f32::from_bits(shared.level.load(Ordering::Acquire)), at as f64 / 1e6);
+        }
+        if !scene.tick(now) {
+            surface.hide();
+            visible = false;
+            continue;
+        }
+        let (w, h) = ((WIDTH * scale).round() as u32, (HEIGHT * scale).round() as u32);
+        if frame.as_ref().is_none_or(|f| f.width() != w || f.height() != h) {
+            frame = tiny_skia::Pixmap::new(w, h);
+        }
+        if let Some(f) = frame.as_mut() {
+            scene.render(f, scale, now);
+            surface.present(f, scale);
+        }
+        surface.pace(started);
+    }
 }
 
-fn emit(app: &AppHandle, phase: Phase, message: Option<String>) {
-    if let Err(e) = app.emit_to(LABEL, "overlay://state", OverlayEvent { phase, message }) {
-        tracing::warn!("overlay emit: {e}");
+fn send(cmd: Cmd) {
+    match SHARED.get() {
+        Some(s) => s.send(cmd),
+        None => tracing::error!("overlay not created"),
     }
 }
 
 /// Shows the overlay without activating Pippo and switches it to `phase`.
-pub fn show(app: &AppHandle, phase: Phase) {
+pub fn show(_app: &AppHandle, phase: Phase) {
     SHOW_GENERATION.fetch_add(1, Ordering::SeqCst);
-    let Some(window) = app.get_webview_window(LABEL) else {
-        tracing::error!("overlay window missing");
-        return;
-    };
-    if let Err(e) = position(app, &window) {
-        tracing::warn!("overlay position: {e:#}");
-    }
-    emit(app, phase, None);
-    #[cfg(target_os = "macos")]
-    macos::show(&window);
-    #[cfg(windows)]
-    windows::show(&window);
+    send(Cmd::Show(phase));
 }
 
-pub fn set_phase(app: &AppHandle, phase: Phase, message: Option<String>) {
-    emit(app, phase, message);
+pub fn set_phase(_app: &AppHandle, phase: Phase, message: Option<String>) {
+    send(Cmd::Phase(phase, message));
 }
 
-/// Plays the exit animation, then hides the window (unless it was re-shown meanwhile).
-pub fn hide_after(app: &AppHandle, delay: Duration) {
+/// After `delay`, plays the exit animation and hides the window (unless it was re-shown meanwhile).
+pub fn hide_after(_app: &AppHandle, delay: Duration) {
     let generation = SHOW_GENERATION.load(Ordering::SeqCst);
-    let app = app.clone();
+    if delay.is_zero() {
+        send(Cmd::Hide);
+        return;
+    }
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(delay).await;
-        if SHOW_GENERATION.load(Ordering::SeqCst) != generation {
-            return;
-        }
-        emit(&app, Phase::Hidden, None);
-        tokio::time::sleep(EXIT_ANIMATION).await;
-        if SHOW_GENERATION.load(Ordering::SeqCst) != generation {
-            return;
-        }
-        if let Some(window) = app.get_webview_window(LABEL) {
-            #[cfg(target_os = "macos")]
-            macos::hide(&window);
-            #[cfg(windows)]
-            windows::hide(&window);
-            #[cfg(not(any(target_os = "macos", windows)))]
-            let _ = window.hide();
+        if SHOW_GENERATION.load(Ordering::SeqCst) == generation {
+            send(Cmd::Hide);
         }
     });
 }
 
-/// Forwards the live microphone level (0..1) to the overlay.
-pub fn send_level(app: &AppHandle, level: f32) {
-    let _ = app.emit_to(LABEL, "overlay://level", level);
+/// Forwards the live microphone level (0..1) to the overlay (~60×/s, lock-free).
+pub fn send_level(_app: &AppHandle, level: f32) {
+    if let Some(s) = SHARED.get() {
+        s.level.store(level.to_bits(), Ordering::Release);
+        let at = s.epoch.elapsed().as_micros() as u64;
+        s.level_at.store(at.max(1), Ordering::Release);
+    }
 }

@@ -14,5 +14,14 @@ fn main() {
             }
         }
     }
+    // Windows + Vulkan: delay-load the Vulkan loader so Pippo starts without a
+    // Vulkan driver (ggml calls vkGetInstanceProcAddr directly → a load-time
+    // import otherwise). See src/delayload.rs for the missing-DLL fallback.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var_os("CARGO_FEATURE_VULKAN").is_some()
+    {
+        println!("cargo:rustc-link-arg=/DELAYLOAD:vulkan-1.dll");
+        println!("cargo:rustc-link-lib=delayimp");
+    }
     tauri_build::build()
 }

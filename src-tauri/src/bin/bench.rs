@@ -152,6 +152,24 @@ fn main() -> anyhow::Result<()> {
     }
     println!("whisper:  {}", report.whisper_system_info.trim());
 
+    if std::env::var_os("BENCH_UNLOAD").is_some() {
+        // Does memory go back to the OS after a model is dropped?
+        let show = |what: &str| println!("{what:<28} {:>6.0} MB", diag::mb(diag::memory().current));
+        show("start");
+        let w = LocalWhisper::default();
+        for i in 1..=3 {
+            w.ensure_loaded(&model)?;
+            show(&format!("loaded #{i}"));
+            let (raw, rate) = read_wav(&wavs[0])?;
+            let audio = dsp::resample_to_16k(&raw, rate)?;
+            let _ = w.transcribe_with(&model, &audio, &TranscribeOptions { language: Some("en".into()), prompt: None })?;
+            show(&format!("after transcribe #{i}"));
+            w.unload();
+            std::thread::sleep(Duration::from_millis(500));
+            show(&format!("unloaded #{i}"));
+        }
+        return Ok(());
+    }
     let mem_before = diag::memory().current;
     let whisper = LocalWhisper::default();
     let t = Instant::now();

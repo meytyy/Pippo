@@ -1,0 +1,66 @@
+name: ram
+
+# Windows memory of Pippo + its WebView2 processes (Task Manager's "Memory"):
+# the published release vs. this branch. Results in the job summary.
+on:
+  push:
+    branches: ["perf/**"]
+    paths: [".github/workflows/ram.yml", "scripts/measure-ram.ps1", "src-tauri/src/**", "ui/**", "src-tauri/Cargo.toml"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CI: "true"
+  CARGO_TERM_COLOR: always
+  GGML_AVX: "ON"
+  GGML_AVX2: "ON"
+  GGML_FMA: "ON"
+  GGML_F16C: "ON"
+
+jobs:
+  release:
+    name: published release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the latest release (silent, per-user)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://github.com/${{ github.repository }}/releases/latest/download/Pippo-Windows-Setup.exe" -OutFile setup.exe
+          Start-Process .\setup.exe -ArgumentList "/S" -Wait
+          $exe = Get-ChildItem "$env:LOCALAPPDATA\Pippo", "$env:ProgramFiles\Pippo" -Filter pippo.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $exe) { throw "pippo.exe not found after install" }
+          "PIPPO_EXE=$($exe.FullName)" >> $env:GITHUB_ENV
+          (Get-Item $exe.FullName).VersionInfo | Format-List ProductVersion, FileVersion
+      - name: Measure
+        shell: pwsh
+        run: |
+          "## Windows memory: published release" >> $env:GITHUB_STEP_SUMMARY
+          ./scripts/measure-ram.ps1 -Exe $env:PIPPO_EXE -Label "release" -Summary $env:GITHUB_STEP_SUMMARY
+
+  branch:
+    name: this branch
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: src-tauri, key: ram-v1 }
+      - name: Windows toolchain
+        uses: ./.github/actions/windows-toolchain
+        with: { vulkan: "true" }
+      - name: Build the app (no installer)
+        shell: cmd
+        run: npx tauri build --no-bundle --features vulkan
+      - name: Measure
+        shell: pwsh
+        run: |
+          "## Windows memory: this branch" >> $env:GITHUB_STEP_SUMMARY
+          ./scripts/measure-ram.ps1 -Exe "src-tauri\target\release\pippo.exe" -Label "${{ github.ref_name }}" -Summary $env:GITHUB_STEP_SUMMARY

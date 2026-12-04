@@ -363,17 +363,24 @@ fn short_message(e: &anyhow::Error) -> String {
 
 /// Frees the local model after `minutes` of inactivity.
 fn schedule_unload(app: &AppHandle, minutes: u32) {
-    if minutes == 0 {
-        return;
-    }
     let state = app.state::<AppState>();
     let generation = state.whisper.touch();
     let whisper = Arc::clone(&state.whisper);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(minutes as u64 * 60)).await;
+        // Once the overlay and the sounds are done, give the dictation's freed
+        // memory (audio buffers, overlay frames) back to the OS.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        if whisper.generation() == generation && phase(&app) == Phase::Idle {
+            crate::diag::trim_memory();
+        }
+        if minutes == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(minutes as u64 * 60).saturating_sub(Duration::from_secs(3))).await;
         if whisper.generation() == generation && phase(&app) == Phase::Idle {
             whisper.unload();
+            crate::diag::trim_memory();
         }
     });
 }

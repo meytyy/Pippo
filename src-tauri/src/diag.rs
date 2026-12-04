@@ -503,3 +503,35 @@ fn detect_gpu() -> Option<Gpu> {
 fn detect_gpu() -> Option<Gpu> {
     None
 }
+
+/// Hands memory that was freed but is still held by the allocator back to the OS
+/// (after a dictation, once Pippo is idle again). macOS keeps freed malloc pages
+/// dirty until memory pressure; Windows keeps them in the working set.
+pub fn trim_memory() {
+    let before = memory().current;
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: null zone = all zones, goal 0 = as much as possible.
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::{
+            Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS},
+            Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
+        };
+        // SAFETY: plain calls on our own process / heap.
+        unsafe {
+            if let Ok(heap) = GetProcessHeap() {
+                HeapCompact(heap, HEAP_FLAGS(0));
+            }
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+    tracing::debug!("memory trimmed: {:.0} → {:.0} MB", mb(before), mb(memory().current));
+}

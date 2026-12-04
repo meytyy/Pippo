@@ -90,6 +90,24 @@ jobs:
           echo "$imports" | grep -A1 -E "^DelayImport \{" | grep -qi vulkan && echo "vulkan-1.dll is delay-loaded"
           ls -la C:/Windows/System32/vulkan-1.dll 2>/dev/null || echo "this runner has no vulkan-1.dll in System32 (the bench exercises the no-Vulkan fallback)"
 
+      # A PC without any Vulkan driver: hide the loader DLL. The app must still start
+      # and transcribe on the CPU (delay-load + failure hook in src/delayload.rs).
+      - name: No vulkan-1.dll at all → CPU fallback
+        if: matrix.name == 'windows-vulkan'
+        shell: pwsh
+        run: |
+          $dll = "C:\Windows\System32\vulkan-1.dll"
+          takeown /f $dll | Out-Null
+          icacls $dll /grant "*S-1-5-32-544:F" | Out-Null
+          Rename-Item $dll "vulkan-1.dll.hidden"
+          $env:BENCH_RUNS = "1"
+          $out = & src-tauri\target\release\bench.exe bench\en_05.wav models\ggml-base-q5_1.bin 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          Rename-Item "C:\Windows\System32\vulkan-1.dll.hidden" "vulkan-1.dll"
+          Write-Host $out
+          if ($code -ne 0 -or $out -notmatch "backend:\s+CPU") { throw "bench without vulkan-1.dll failed (exit $code)" }
+          "### Without vulkan-1.dll: OK, CPU fallback" >> $env:GITHUB_STEP_SUMMARY
+
       - name: Run bench
         shell: bash
         timeout-minutes: 60

@@ -10,8 +10,6 @@
 
 use std::{
     cell::RefCell,
-    ffi::c_void,
-    ptr::NonNull,
     sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
@@ -26,9 +24,11 @@ use objc2::{
 use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSEvent, NSPanel, NSScreen, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_core_graphics::{
-    kCGColorSpaceSRGB, CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage,
-    CGImageAlphaInfo,
+use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_graphics::{kCGColorSpaceSRGB, CGColorSpace};
+use objc2_io_surface::{
+    kIOSurfaceBytesPerElement, kIOSurfaceColorSpace, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth,
+    IOSurfaceLockOptions, IOSurfaceRef,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use parking_lot::Mutex;
@@ -46,21 +46,50 @@ thread_local! {
 }
 
 struct Frame {
-    image: objc2_core_foundation::CFRetained<CGImage>,
+    surface: CFRetained<IOSurfaceRef>,
     scale: f64,
 }
 
-// SAFETY: CGImage is immutable and thread-safe (CoreGraphics guarantees it).
+// SAFETY: IOSurface objects are thread-safe (the kernel arbitrates access).
 unsafe impl Send for Frame {}
+
+/// Frames go to CoreAnimation as IOSurfaces tagged sRGB: the WindowServer then
+/// colour-matches them on the GPU while compositing (a CGImage in a colour space
+/// other than the display's is converted by vImage on our main thread every frame).
+/// A few rotate so we never write into one that is on screen.
+const POOL: usize = 3;
+const BGRA: i32 = 0x4247_5241; // 'BGRA'
+
+fn new_surface(w: usize, h: usize, colorspace: &CFType) -> Option<CFRetained<IOSurfaceRef>> {
+    // SAFETY: statics are valid CFStrings; plain IOSurface creation.
+    unsafe {
+        let keys: [&CFString; 4] = [kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat];
+        let (wv, hv, bv, fv) = (
+            CFNumber::new_i32(w as i32),
+            CFNumber::new_i32(h as i32),
+            CFNumber::new_i32(4),
+            CFNumber::new_i32(BGRA),
+        );
+        let values: [&CFNumber; 4] = [&wv, &hv, &bv, &fv];
+        let props = CFDictionary::from_slices(&keys, &values);
+        let surface = IOSurfaceRef::new(props.as_opaque())?;
+        surface.set_value(kIOSurfaceColorSpace, colorspace);
+        Some(surface)
+    }
+}
 
 pub struct Panel {
     app: AppHandle,
     /// Latest frame waiting for the main thread.
     pending: Arc<Mutex<Option<Frame>>>,
-    colorspace: objc2_core_foundation::CFRetained<CGColorSpace>,
+    /// sRGB as an IOSurface colour-space property list.
+    colorspace: CFRetained<CFType>,
+    surfaces: Vec<CFRetained<IOSurfaceRef>>,
+    surface_size: (usize, usize),
+    next: usize,
 }
 
-// SAFETY: only the CGColorSpace (thread-safe CF object) is not Send by type.
+// SAFETY: CF objects used here (property list, IOSurfaces) are thread-safe.
 unsafe impl Send for Panel {}
 
 fn with_panel(f: impl FnOnce(&NSPanel, MainThreadMarker)) {
@@ -116,8 +145,12 @@ impl Panel {
             app: app.clone(),
             pending: Arc::new(Mutex::new(None)),
             colorspace: CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
-                .or_else(CGColorSpace::new_device_rgb)
+                .and_then(|cs| cs.property_list())
+                .map(|pl| unsafe { CFRetained::cast_unchecked::<CFType>(pl) })
                 .context("sRGB colour space")?,
+            surfaces: Vec::new(),
+            surface_size: (0, 0),
+            next: 0,
         })
     }
 
@@ -130,11 +163,6 @@ impl Panel {
             .ok()?;
         rx.recv_timeout(Duration::from_millis(500)).ok()
     }
-}
-
-unsafe extern "C-unwind" fn release_bytes(info: *mut c_void, _data: NonNull<c_void>, _size: usize) {
-    // SAFETY: `info` is the Box<Vec<u8>> leaked in `present`.
-    drop(unsafe { Box::from_raw(info as *mut Vec<u8>) });
 }
 
 impl Surface for Panel {
@@ -174,35 +202,36 @@ impl Surface for Panel {
 
     fn present(&mut self, frame: &tiny_skia::Pixmap, scale: f32) {
         let (w, h) = (frame.width() as usize, frame.height() as usize);
-        let bytes = Box::into_raw(Box::new(frame.data().to_vec()));
-        // SAFETY: the provider owns `bytes` until `release_bytes`; length matches.
-        let image = unsafe {
-            let provider = CGDataProvider::with_data(
-                bytes as *mut c_void,
-                (*bytes).as_ptr() as *const c_void,
-                (*bytes).len(),
-                Some(release_bytes),
-            );
-            let Some(provider) = provider else {
-                drop(Box::from_raw(bytes));
-                return;
-            };
-            CGImage::new(
-                w,
-                h,
-                8,
-                32,
-                w * 4,
-                Some(&self.colorspace),
-                CGBitmapInfo(CGImageAlphaInfo::PremultipliedLast.0),
-                Some(&provider),
-                std::ptr::null(),
-                false,
-                CGColorRenderingIntent::RenderingIntentDefault,
-            )
+        if self.surface_size != (w, h) {
+            self.surfaces = (0..POOL).filter_map(|_| new_surface(w, h, &self.colorspace)).collect();
+            self.surface_size = (w, h);
+        }
+        let n = self.surfaces.len();
+        let Some(i) = (0..n).map(|k| (self.next + k) % n).find(|&i| !self.surfaces[i].is_in_use()) else {
+            return; // all on screen / in flight: skip this frame
         };
-        let Some(image) = image else { return };
-        let queued = self.pending.lock().replace(Frame { image, scale: scale as f64 }).is_some();
+        self.next = (i + 1) % n;
+        let surface = self.surfaces[i].clone();
+        // SAFETY: locked for CPU writes; the base address spans bytes_per_row × h.
+        unsafe {
+            if surface.lock(IOSurfaceLockOptions::empty(), std::ptr::null_mut()) != 0 {
+                return;
+            }
+            let stride = surface.bytes_per_row();
+            let base = surface.base_address().as_ptr() as *mut u8;
+            let dst = std::slice::from_raw_parts_mut(base, stride * h);
+            for (drow, srow) in dst.chunks_exact_mut(stride).zip(frame.data().chunks_exact(w * 4)) {
+                for (d, s) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = s[3];
+                }
+            }
+            surface.unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
+        }
+        let image = surface;
+        let queued = self.pending.lock().replace(Frame { surface: image, scale: scale as f64 }).is_some();
         if queued {
             return; // a hop is already on its way and will take the newest frame
         }
@@ -211,9 +240,10 @@ impl Surface for Panel {
             let Some(frame) = pending.lock().take() else { return };
             with_panel(|panel, _| {
                 let Some(layer) = panel.contentView().and_then(|v| v.layer()) else { return };
-                // SAFETY: a CGImage is a valid `contents` object for CALayer.
+                // SAFETY: an IOSurfaceRef (toll-free bridged to IOSurface) is a valid
+                // `contents` object for CALayer.
                 unsafe {
-                    let obj = &*(objc2_core_foundation::CFRetained::as_ptr(&frame.image).as_ptr() as *const AnyObject);
+                    let obj = &*(CFRetained::as_ptr(&frame.surface).as_ptr() as *const AnyObject);
                     layer.setContents(Some(obj));
                 }
                 layer.setContentsScale(frame.scale);
@@ -223,6 +253,8 @@ impl Surface for Panel {
 
     fn hide(&mut self) {
         self.pending.lock().take();
+        self.surfaces.clear();
+        self.surface_size = (0, 0);
         let _ = self.app.run_on_main_thread(|| {
             with_panel(|panel, _| {
                 panel.orderOut(None);

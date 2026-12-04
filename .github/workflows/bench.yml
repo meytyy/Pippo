@@ -6,9 +6,9 @@ name: bench
 on:
   push:
     branches: [main, "perf/**"]
-    paths: ["src-tauri/**", "bench/**", ".github/workflows/bench.yml"]
+    paths: ["src-tauri/**", "bench/**", ".github/workflows/bench.yml", ".github/windows-env.sh", ".github/actions/**"]
   pull_request:
-    paths: ["src-tauri/**", "bench/**", ".github/workflows/bench.yml"]
+    paths: ["src-tauri/**", "bench/**", ".github/workflows/bench.yml", ".github/windows-env.sh", ".github/actions/**"]
   workflow_dispatch:
 
 concurrency:

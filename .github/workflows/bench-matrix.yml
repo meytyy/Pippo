@@ -6,7 +6,7 @@ name: bench-matrix
 on:
   push:
     branches: ["perf/**"]
-    paths: [".github/workflows/bench-matrix.yml"]
+    paths: [".github/workflows/bench-matrix.yml", ".github/windows-env.sh", ".github/actions/**"]
   workflow_dispatch:
 
 concurrency:

@@ -6,6 +6,20 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- Windows: transcription took up to several minutes. whisper.cpp was built without compiler optimisations on Windows; it is now an optimised build (AVX2/FMA/F16C), about 20–50× faster: a 10-second phrase takes ~1.5 s with the `base` model and ~5 s with `small` on a 2-core machine.
+- Windows: Pippo starts and dictates on PCs without a Vulkan driver (falls back to the CPU).
+
+### Changed
+- The model is picked for your hardware by default (Settings → «Подбирать модель под компьютер»): `large-v3-turbo` on Apple Silicon and discrete GPUs, `small` on other GPUs and capable CPUs, `base` on modest machines. You can still choose any model.
+- `base` and `small` now use quantised (q5_1) models: 2–3× smaller downloads and half the memory, practically the same accuracy. Existing downloads are replaced in the background.
+- Windows: speech recognition runs on the GPU via Vulkan when available.
+- The recording overlay is drawn natively instead of in a web view: same look and animation, half the CPU while recording and no browser processes in the background.
+- Speech recognition runs in a separate process that starts when you press the hotkey and exits after 2 minutes of inactivity (configurable, or “never”), so the model’s memory goes back to the system. A GPU driver crash no longer takes Pippo down: it retries on the CPU.
+- The model is no longer loaded at launch: it loads while you speak.
+- Memory: idle Pippo uses ~20 MB on macOS (was ~150 MB with its web view helpers) and ~7 MB on Windows (was ~60 MB with WebView2); the settings window frees its memory when closed.
+- Faster decoding for short phrases; recognition threads match the number of physical cores.
+
 ## [0.1.1] - 2026-11-28
 
 ### Fixed

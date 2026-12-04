@@ -98,6 +98,47 @@ fn startup_report_and_auto_model(app: &AppHandle) {
         );
         tracing::info!("memory at startup: {:.0} MB", diag::mb(diag::memory().current));
         apply_recommended_model(&app);
+        warm_up_after_update(&app);
+    });
+}
+
+/// The first model load of a new build compiles the GPU shaders (Metal: ~8 s),
+/// which would land on the first dictation after an update. So once per version,
+/// a minute after launch, load the model in the worker and let it exit: the
+/// compiled shaders stay in the system cache, the memory goes back right away.
+fn warm_up_after_update(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let s = state.settings.get();
+    let version = env!("CARGO_PKG_VERSION");
+    if s.warmed_version == version
+        || s.engine != settings::EngineKind::Local
+        || !s.onboarding_done
+        || !state.models.is_downloaded(s.model)
+    {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let state = app.state::<AppState>();
+        if *state.phase.lock() != Phase::Idle || state.whisper.is_loaded() {
+            return; // the user is dictating: that load does the job
+        }
+        let path = state.models.path(state.settings.get().model);
+        let whisper = state.whisper.clone();
+        let started = std::time::Instant::now();
+        let res = tauri::async_runtime::spawn_blocking(move || whisper.ensure_loaded(&path)).await;
+        if *state.phase.lock() == Phase::Idle {
+            state.whisper.unload();
+        }
+        match res {
+            Ok(Ok(())) => {
+                tracing::info!("post-update warm-up (shader compile) in {:?}", started.elapsed());
+                let _ = state.settings.update(|s| s.warmed_version = version.to_string());
+            }
+            Ok(Err(e)) => tracing::warn!("post-update warm-up: {e:#}"),
+            Err(e) => tracing::warn!("post-update warm-up: {e}"),
+        }
     });
 }
 

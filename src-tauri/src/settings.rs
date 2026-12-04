@@ -65,6 +65,9 @@ pub struct Settings {
     pub unload_after_min: u32,
     pub paste_method: PasteMethod,
     pub onboarding_done: bool,
+    /// App version whose GPU shaders were last compiled (see `warm_up_after_update`).
+    #[serde(default)]
+    pub warmed_version: String,
     /// Schema version, for one-time migrations of old defaults (0 = before 0.2).
     /// Field-level default: a file without the key is old (0), not current.
     #[serde(default)]
@@ -104,6 +107,7 @@ impl Default for Settings {
             paste_method: PasteMethod::Clipboard,
             onboarding_done: false,
             settings_version: SETTINGS_VERSION,
+            warmed_version: String::new(),
         }
     }
 }

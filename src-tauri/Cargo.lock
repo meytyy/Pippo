@@ -3646,6 +3646,7 @@ dependencies = [
  "enigo",
  "futures-util",
  "keyring",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
@@ -3666,6 +3667,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "whisper-rs",
+ "whisper-rs-sys",
  "windows 0.62.2",
 ]
 

@@ -1,20 +1,34 @@
 //! Offline benchmark of the transcription pipeline (no UI, no microphone).
 //!
-//! cargo run --release --features bench --bin pippo-bench -- speech.wav [model.bin] [lang]
+//!   cargo run --release --bin bench -- <wav | dir of wavs> <model.bin> [lang]
 //!
-//! Reads a 16-bit PCM WAV, runs resample → VAD trim → local Whisper and prints
-//! the text and the timings that matter for "stop → paste" latency.
+//! For every 16-bit PCM WAV: resample → VAD trim → local Whisper (the same code
+//! path as the app after the user stops recording). Prints model load time,
+//! stop→text latency, real-time factor, peak memory, backend, threads and the
+//! CPU features ggml was built with. If `<name>.txt` sits next to a WAV it is
+//! used as the reference text and WER/CER are reported.
+//!
+//! Language: the `lang` argument, else the file-name prefix (`ru_…`, `en_…`),
+//! else whisper's language probe (as in the app).
+//!
+//! `BENCH_RUNS` (default 3) sets the runs per file; `BENCH_SUMMARY=<file>` appends
+//! a markdown report (CI points it at `$GITHUB_STEP_SUMMARY`).
 
-use std::{path::PathBuf, time::Instant};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use pippo_lib::{
     audio::dsp::{self, Trimmed},
+    diag::{self, SystemReport},
     transcribe::{local::LocalWhisper, TranscribeOptions},
 };
 
-fn read_wav(path: &str) -> anyhow::Result<(Vec<f32>, u32)> {
+fn read_wav(path: &Path) -> anyhow::Result<(Vec<f32>, u32)> {
     let bytes = std::fs::read(path)?;
-    anyhow::ensure!(&bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE", "not a WAV file");
+    anyhow::ensure!(bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE", "not a WAV file");
     let (mut pos, mut rate, mut channels, mut bits) = (12usize, 0u32, 1usize, 16u16);
     while pos + 8 <= bytes.len() {
         let id = &bytes[pos..pos + 4];
@@ -40,101 +54,220 @@ fn read_wav(path: &str) -> anyhow::Result<(Vec<f32>, u32)> {
     anyhow::bail!("no data chunk")
 }
 
+/// Lowercase words without punctuation; `ё` folded into `е`.
+fn words(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .replace('ё', "е")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn edit_distance<T: PartialEq>(a: &[T], b: &[T]) -> usize {
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.iter().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, y) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(x != y)).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// (WER, CER) of `hyp` against `reference`.
+fn error_rates(reference: &str, hyp: &str) -> (f32, f32) {
+    let (r, h) = (words(reference), words(hyp));
+    let wer = edit_distance(&r, &h) as f32 / r.len().max(1) as f32;
+    let (rc, hc): (Vec<char>, Vec<char>) = (r.join(" ").chars().collect(), h.join(" ").chars().collect());
+    let cer = edit_distance(&rc, &hc) as f32 / rc.len().max(1) as f32;
+    (wer, cer)
+}
+
+struct Row {
+    file: String,
+    secs: f32,
+    lang: String,
+    first: Duration,
+    median: Duration,
+    wer: Option<(f32, f32)>,
+    text: String,
+}
+
+fn ms(d: Duration) -> String {
+    format!("{:.0} ms", d.as_secs_f64() * 1000.0)
+}
+
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new(
-            std::env::var("PIPPO_LOG").unwrap_or_else(|_| "pippo_lib=info".into()),
+            std::env::var("PIPPO_LOG").unwrap_or_else(|_| "warn".into()),
         ))
         .with_writer(std::io::stderr)
         .init();
+    whisper_rs::install_logging_hooks();
+
     let args: Vec<String> = std::env::args().collect();
-    let wav = args.get(1).ok_or_else(|| anyhow::anyhow!("usage: pippo-bench <wav> [model] [lang]"))?;
-    let model = args.get(2).map(PathBuf::from).unwrap_or_else(|| {
-        let home = std::env::var("HOME").unwrap_or_default();
-        PathBuf::from(home).join("Library/Application Support/app.pippo.voice/models/ggml-large-v3-turbo-q5_0.bin")
-    });
-    let lang = args.get(3).cloned();
+    let usage = "usage: bench <wav | dir> <model.bin> [lang]";
+    let input = PathBuf::from(args.get(1).ok_or_else(|| anyhow::anyhow!(usage))?);
+    let model = PathBuf::from(args.get(2).ok_or_else(|| anyhow::anyhow!(usage))?);
+    let lang_arg = args.get(3).cloned();
+    let runs: usize = std::env::var("BENCH_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(3).max(1);
 
-    let (raw, rate) = read_wav(wav)?;
+    let mut wavs: Vec<PathBuf> = if input.is_dir() {
+        std::fs::read_dir(&input)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")))
+            .collect()
+    } else {
+        vec![input.clone()]
+    };
+    wavs.sort();
+    anyhow::ensure!(!wavs.is_empty(), "no WAV files in {}", input.display());
 
-    // API mode: PIPPO_API=<base url> [PIPPO_API_KEY=...]
-    if let Ok(base) = std::env::var("PIPPO_API") {
-        use pippo_lib::transcribe::{openai::OpenAiTranscriber, Transcriber};
-        let t = OpenAiTranscriber { base_url: base, model: "whisper-1".into(), api_key: std::env::var("PIPPO_API_KEY").ok() };
-        let audio = dsp::resample_to_16k(&raw, rate)?;
-        let opts = TranscribeOptions { language: Some("ru".into()), prompt: Some("Pippo".into()) };
-        match t.transcribe(&audio, &opts) {
-            Ok(text) => println!("api → {text:?}"),
-            Err(e) => println!("api error → {e}"),
-        }
-        return Ok(());
+    let model_name = model.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
+    let report = SystemReport::collect(LocalWhisper::threads());
+    println!("model:    {model_name}");
+    println!("backend:  {}", report.backend);
+    println!("devices:  {}", report.devices.join("; "));
+    println!(
+        "threads:  {} (physical cores {}, logical {})",
+        report.threads, report.physical_cores, report.logical_cores
+    );
+    println!("ggml cpu: {}", report.ggml_cpu_features.join(" "));
+    if !report.cpu_supports.is_empty() {
+        println!("cpu has:  {}", report.cpu_supports.join(" "));
     }
-    println!("input: {:.2}s @ {rate} Hz", raw.len() as f32 / rate as f32);
+    let missing = report.missing_simd();
+    if !missing.is_empty() {
+        println!("WARNING:  ggml built without {missing:?} that this CPU supports");
+    }
+    println!("whisper:  {}", report.whisper_system_info.trim());
 
+    let mem_before = diag::memory().current;
     let whisper = LocalWhisper::default();
     let t = Instant::now();
     whisper.ensure_loaded(&model)?;
-    println!("model load: {:?}", t.elapsed());
+    let load = t.elapsed();
+    let mem_loaded = diag::memory().current;
+    println!(
+        "load:     {} (memory {:.0} → {:.0} MB)\n",
+        ms(load),
+        diag::mb(mem_before),
+        diag::mb(mem_loaded)
+    );
 
-    let mut lang = lang;
-    if lang.is_none() {
-        let audio = dsp::resample_to_16k(&raw, rate)?;
-        for _ in 0..2 {
-            let t = Instant::now();
-            let l = whisper.detect_language(&model, &audio)?;
-            println!("language probe (runs during recording): {l:?} in {:?}", t.elapsed());
-            lang = l.map(|(l, _)| l.to_string());
+    let mut rows = Vec::new();
+    for wav in &wavs {
+        let (raw, rate) = read_wav(wav)?;
+        let file = wav.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
+        let secs = raw.len() as f32 / rate as f32;
+        let mut lang = lang_arg.clone().or_else(|| {
+            let prefix = file.split(['_', '-', '.']).next().unwrap_or("");
+            (prefix.len() == 2 && prefix.chars().all(|c| c.is_ascii_lowercase())).then(|| prefix.to_string())
+        });
+        if lang.is_none() {
+            let audio = dsp::resample_to_16k(&raw, rate)?;
+            lang = whisper.detect_language(&model, &audio)?.map(|(l, _)| l.to_string());
         }
-    }
-    let opts = TranscribeOptions { language: lang, prompt: None };
-    for run in 1..=3 {
-        let t0 = Instant::now();
-        let audio = dsp::resample_to_16k(&raw, rate)?;
-        let t_rs = t0.elapsed();
-        let speech = match dsp::trim_silence(&audio) {
-            Trimmed::Speech(s) => s,
-            other => anyhow::bail!("VAD rejected input: {other:?}"),
+        let opts = TranscribeOptions {
+            language: lang.clone(),
+            prompt: None,
         };
-        let t_vad = t0.elapsed();
-        let text = whisper.transcribe_with(&model, &speech, &opts)?;
-        println!(
-            "run {run}: resample {:?}, vad {:?}, total stop→text {:?} ({:.2}s speech)\n  → {text}",
-            t_rs,
-            t_vad - t_rs,
-            t0.elapsed(),
-            speech.len() as f32 / 16_000.0
-        );
-    }
-    if std::env::var_os("PIPPO_PROFILE").is_none() {
-        // In the app the probe usually follows an earlier dictation (window ≥ 1024).
-        let audio = dsp::resample_to_16k(&raw, rate)?;
-        let t = Instant::now();
-        let l = whisper.detect_language(&model, &audio)?;
-        println!("language probe after a dictation: {l:?} in {:?}", t.elapsed());
-    }
-    if std::env::var_os("PIPPO_PROFILE").is_some() {
-        profile(&model, &raw, rate)?;
-    }
-    Ok(())
-}
-
-/// Times mel / encoder separately to see where the latency goes.
-fn profile(model: &std::path::Path, raw: &[f32], rate: u32) -> anyhow::Result<()> {
-    use whisper_rs::{WhisperContext, WhisperContextParameters};
-    let audio = dsp::resample_to_16k(raw, rate)?;
-    for flash in [true, false] {
-        let mut p = WhisperContextParameters::default();
-        p.use_gpu(true).flash_attn(flash);
-        let ctx = WhisperContext::new_with_params(model.to_str().unwrap_or_default(), p)?;
-        let mut st = ctx.create_state()?;
-        for i in 0..3 {
-            let t = Instant::now();
-            st.pcm_to_mel(&audio, 4)?;
-            let mel = t.elapsed();
-            let t = Instant::now();
-            st.encode(0, 4)?;
-            println!("flash={flash} #{i}: mel {:?}, encode {:?}", mel, t.elapsed());
+        let mut times = Vec::new();
+        let mut text = String::new();
+        for _ in 0..runs {
+            // Same steps as controller::process after the user stops recording.
+            let t0 = Instant::now();
+            let audio = dsp::resample_to_16k(&raw, rate)?;
+            let speech = match dsp::trim_silence(&audio) {
+                Trimmed::Speech(s) => s,
+                other => anyhow::bail!("{file}: VAD rejected input: {other:?}"),
+            };
+            text = whisper.transcribe_with(&model, &speech, &opts)?;
+            times.push(t0.elapsed());
         }
+        let first = times[0];
+        times.sort();
+        let median = times[times.len() / 2];
+        let reference = std::fs::read_to_string(wav.with_extension("txt")).ok();
+        let wer = reference.as_deref().map(|r| error_rates(r, &text));
+        println!(
+            "{file}: {secs:.1}s [{}] first {} · median {} · RTF {:.3}{}",
+            lang.as_deref().unwrap_or("?"),
+            ms(first),
+            ms(median),
+            median.as_secs_f32() / secs,
+            wer.map(|(w, c)| format!(" · WER {:.1}% CER {:.1}%", w * 100.0, c * 100.0)).unwrap_or_default()
+        );
+        println!("  → {text}");
+        rows.push(Row {
+            file,
+            secs,
+            lang: lang.unwrap_or_else(|| "?".into()),
+            first,
+            median,
+            wer,
+            text,
+        });
+    }
+    let mem = diag::memory();
+    println!("\npeak memory: {:.0} MB (now {:.0} MB)", diag::mb(mem.peak), diag::mb(mem.current));
+
+    if let Ok(path) = std::env::var("BENCH_SUMMARY") {
+        let os = if cfg!(windows) {
+            "Windows"
+        } else if cfg!(target_os = "macos") {
+            "macOS"
+        } else {
+            std::env::consts::OS
+        };
+        let mut md = String::new();
+        md.push_str(&format!(
+            "### {os} · `{model_name}` · {}\n\n",
+            report.backend
+        ));
+        md.push_str(&format!(
+            "threads {} (physical {}, logical {}) · ggml CPU: {} · load {} · peak memory {:.0} MB{}\n\n",
+            report.threads,
+            report.physical_cores,
+            report.logical_cores,
+            report.ggml_cpu_features.join(" "),
+            ms(load),
+            diag::mb(mem.peak),
+            if missing.is_empty() {
+                String::new()
+            } else {
+                format!(" · **missing SIMD: {}**", missing.join(" "))
+            }
+        ));
+        md.push_str("| file | audio | lang | first run | median | RTF | WER | CER |\n|---|---|---|---|---|---|---|---|\n");
+        for r in &rows {
+            let (w, c) = r
+                .wer
+                .map(|(w, c)| (format!("{:.1}%", w * 100.0), format!("{:.1}%", c * 100.0)))
+                .unwrap_or_default();
+            md.push_str(&format!(
+                "| {} | {:.0} s | {} | {} | {} | {:.3} | {w} | {c} |\n",
+                r.file,
+                r.secs,
+                r.lang,
+                ms(r.first),
+                ms(r.median),
+                r.median.as_secs_f32() / r.secs
+            ));
+        }
+        md.push_str("\n<details><summary>texts</summary>\n\n");
+        for r in &rows {
+            md.push_str(&format!("- `{}`: {}\n", r.file, r.text));
+        }
+        md.push_str("\n</details>\n\n");
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?
+            .write_all(md.as_bytes())?;
     }
     Ok(())
 }

@@ -37,13 +37,14 @@ template‑иконка menu bar из `assets/tray-template.svg`, нужен `rs
 ```bash
 cd src-tauri
 cargo test --lib                     # DSP (ресемплинг, VAD), фильтр галлюцинаций
-cargo clippy --all-targets --features bench -- -D warnings
+cargo clippy --all-targets -- -D warnings
 
-# офлайн-замер «стоп → текст» без UI и микрофона (16‑битный WAV любой частоты)
-say -v Milena -o /tmp/ru.wav --data-format=LEI16@48000 "Привет! Сегодня я закончил code review…"
-cargo run --release --features bench --bin pippo-bench -- /tmp/ru.wav
-# API-движок против любого совместимого сервера:
-PIPPO_API=http://127.0.0.1:8000/v1 PIPPO_API_KEY=… cargo run --release --features bench --bin pippo-bench -- /tmp/ru.wav
+# офлайн-замер без UI и микрофона: загрузка модели, «стоп → текст», RTF, пиковая
+# память, backend (CPU/Metal/Vulkan/CUDA), потоки, CPU-фичи ggml, WER/CER против bench/*.txt
+cargo run --release --bin bench -- ../bench ~/path/to/ggml-small.bin      # все WAV из bench/
+cargo run --release --bin bench -- ../bench/ru_05.wav model.bin ru        # один файл, язык явно
+PIPPO_FORCE_CPU=1 cargo run --release --bin bench -- ../bench model.bin  # без GPU
+# BENCH_RUNS=N — прогонов на файл; BENCH_SUMMARY=file.md — дописать markdown-отчёт
 ```
 
 ### CI

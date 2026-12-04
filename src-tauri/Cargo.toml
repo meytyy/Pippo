@@ -15,11 +15,11 @@ path = "src/lib.rs"
 name = "pippo"
 path = "src/main.rs"
 
-# Dev tool: offline latency/quality benchmark of the transcription pipeline.
+# Dev tool: offline latency/memory/quality benchmark of the transcription pipeline.
+#   cargo run --release --bin bench -- <wav|dir> <model> [lang]
 [[bin]]
-name = "pippo-bench"
+name = "bench"
 path = "src/bin/bench.rs"
-required-features = ["bench"]
 
 [build-dependencies]
 tauri-build = { version = "2.5", features = [] }
@@ -42,6 +42,8 @@ tracing-appender = "0.2"
 cpal = "0.18"
 rubato = "5"
 whisper-rs = { version = "0.16", features = ["tracing_backend"] }
+# Same crate whisper-rs links; used directly for ggml device / CPU-feature diagnostics.
+whisper-rs-sys = "0.15"
 enigo = { version = "0.6", default-features = false }
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 keyring = "4"
@@ -57,6 +59,7 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSData", "NSGeometry", "NSThread"] }
 objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSPanel", "NSResponder", "NSRunningApplication", "NSWorkspace", "NSSound", "NSApplication", "NSGraphics", "NSView"] }
 block2 = "0.6"
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -67,14 +70,13 @@ windows = { version = "0.62", features = [
   "Win32_System_Registry",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
+  "Win32_System_ProcessStatus",
 ] }
 
 [features]
 # GPU backends for whisper.cpp on Windows/Linux (macOS always uses Metal).
 cuda = ["whisper-rs/cuda"]
 vulkan = ["whisper-rs/vulkan"]
-# Builds the `pippo-bench` dev tool: cargo run --release --features bench --bin pippo-bench -- <wav> [model]
-bench = []
 
 [profile.release]
 codegen-units = 1

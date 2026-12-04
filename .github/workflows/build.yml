@@ -42,7 +42,7 @@ jobs:
       - name: clippy + unit tests
         working-directory: src-tauri
         run: |
-          cargo clippy --all-targets --features bench -- -D warnings
+          cargo clippy --all-targets -- -D warnings
           cargo test --lib
 
   macos:

@@ -1,0 +1,88 @@
+name: bench
+
+# Transcription latency / memory / quality on the CI runners, with the same
+# whisper.cpp build flags as the release. Results go to the job summary.
+#   cargo run --release --bin bench -- bench <model.bin>
+on:
+  push:
+    branches: [main, "perf/**"]
+    paths: ["src-tauri/**", "bench/**", ".github/workflows/bench.yml"]
+  pull_request:
+    paths: ["src-tauri/**", "bench/**", ".github/workflows/bench.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CI: "true"
+  CARGO_TERM_COLOR: always
+  # Same as build.yml / release.yml.
+  GGML_AVX: "ON"
+  GGML_AVX2: "ON"
+  GGML_FMA: "ON"
+  GGML_F16C: "ON"
+
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      # tauri::generate_context! embeds the built frontend.
+      - run: npm ci && npm run build
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: src-tauri, key: bench }
+      - name: libclang for bindgen (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+
+      - name: Models (cached)
+        id: models
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: whisper-models-v1-base-small-turbo
+      - name: Download models
+        if: steps.models.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p models
+          for f in ggml-base.bin ggml-small.bin ggml-large-v3-turbo-q5_0.bin; do
+            curl -fsSL --retry 3 -o "models/$f" "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$f"
+          done
+          ls -la models
+
+      - name: Build bench (release profile, same flags as the app)
+        working-directory: src-tauri
+        shell: bash
+        run: cargo build --release --bin bench
+
+      - name: Run bench
+        shell: bash
+        env:
+          BENCH_RUNS: "2"
+        run: |
+          set -uo pipefail
+          exe=src-tauri/target/release/bench
+          {
+            echo "## ${{ runner.os }} ($(uname -m))"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          status=0
+          for m in ggml-base.bin ggml-small.bin ggml-large-v3-turbo-q5_0.bin; do
+            echo "::group::$m"
+            BENCH_SUMMARY="$GITHUB_STEP_SUMMARY" timeout 1800 "$exe" bench "models/$m" || { echo "::error::bench failed for $m"; status=1; }
+            echo "::endgroup::"
+          done
+          exit $status

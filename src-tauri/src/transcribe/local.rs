@@ -72,7 +72,10 @@ impl LocalWhisper {
         let started = Instant::now();
         let path_str = path.to_str().ok_or_else(|| anyhow!("bad model path"))?;
         let mut params = WhisperContextParameters::default();
-        params.use_gpu(true).flash_attn(true);
+        // PIPPO_FORCE_CPU=1: diagnostics / benchmarking of the CPU path.
+        params
+            .use_gpu(std::env::var_os("PIPPO_FORCE_CPU").is_none())
+            .flash_attn(true);
         let ctx = WhisperContext::new_with_params(path_str, params)
             .map_err(|e| anyhow!("не удалось загрузить модель: {e}"))?;
         let state = ctx.create_state().map_err(|e| anyhow!("whisper state: {e}"))?;
@@ -107,7 +110,7 @@ impl LocalWhisper {
         let started = Instant::now();
         let clip = &audio[..audio.len().min(PROBE_SAMPLES)];
 
-        let threads = Self::base_params_threads();
+        let threads = Self::threads();
         loaded.state.pcm_to_mel(clip, threads).map_err(|e| anyhow!("probe mel: {e}"))?;
         let (top, probs) = loaded
             .state
@@ -122,12 +125,13 @@ impl LocalWhisper {
         Ok(lang)
     }
 
-    fn base_params_threads() -> usize {
+    /// Threads given to whisper.cpp.
+    pub fn threads() -> usize {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8)
     }
 
     fn base_params<'a, 'b>() -> FullParams<'a, 'b> {
-        let threads = Self::base_params_threads() as i32;
+        let threads = Self::threads() as i32;
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         params.set_n_threads(threads);
         params.set_translate(false);

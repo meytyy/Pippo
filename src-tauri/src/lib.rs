@@ -3,6 +3,7 @@
 pub mod audio;
 pub mod commands;
 pub mod controller;
+pub mod diag;
 pub mod hotkey;
 pub mod logging;
 pub mod overlay;
@@ -96,6 +97,27 @@ fn warm_up_model(app: &AppHandle) {
         if whisper.generation() == generation && *st.phase.lock() == Phase::Idle {
             whisper.unload();
         }
+    });
+}
+
+/// Writes backend / CPU-feature / thread / model info to the log, so a log from a
+/// slow machine says why it is slow. Off the main thread: GPU enumeration
+/// (Vulkan especially) can take a moment.
+fn log_system_report(s: &settings::Settings, models: &ModelManager) {
+    let engine = s.engine;
+    let model = s.model;
+    let model_path = models.path(model);
+    let downloaded = models.is_downloaded(model);
+    std::thread::spawn(move || {
+        tracing::info!(
+            "engine {engine:?}, model {:?} ({}, {})",
+            model,
+            model_path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+            if downloaded { "downloaded" } else { "not downloaded" }
+        );
+        diag::SystemReport::collect(LocalWhisper::threads()).log();
+        let mem = diag::memory();
+        tracing::info!("memory at startup: {:.0} MB", diag::mb(mem.current));
     });
 }
 
@@ -211,6 +233,7 @@ pub fn run() {
                 tracing::error!("tray: {e:#}");
             }
             controller::spawn(handle.clone());
+            log_system_report(&s, &app.state::<AppState>().models);
             warm_up_model(&handle);
             updater::spawn_checker(&handle);
             if let Err(e) = hotkey::apply(&handle, &s.hotkey) {

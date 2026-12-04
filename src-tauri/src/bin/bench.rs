@@ -128,6 +128,13 @@ fn main() -> anyhow::Result<()> {
 
     let model_name = model.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
     let report = SystemReport::collect(LocalWhisper::threads());
+    let variant = format!(
+        "openmp {} · flash_attn {} · {}",
+        if cfg!(feature = "openmp") { "on" } else { "off" },
+        if std::env::var_os("PIPPO_NO_FLASH").is_some() { "off" } else { "on" },
+        std::env::var("BENCH_VARIANT").unwrap_or_else(|_| "local build".into())
+    );
+    println!("variant:  {variant}");
     println!("model:    {model_name}");
     println!("backend:  {}", report.backend);
     println!("devices:  {}", report.devices.join("; "));
@@ -225,7 +232,7 @@ fn main() -> anyhow::Result<()> {
         };
         let mut md = String::new();
         md.push_str(&format!(
-            "### {os} · `{model_name}` · {}\n\n",
+            "### {os} · `{model_name}` · {} · {variant}\n\n",
             report.backend
         ));
         md.push_str(&format!(

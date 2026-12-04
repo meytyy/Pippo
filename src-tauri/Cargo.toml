@@ -77,6 +77,8 @@ windows = { version = "0.62", features = [
 # GPU backends for whisper.cpp on Windows/Linux (macOS always uses Metal).
 cuda = ["whisper-rs/cuda"]
 vulkan = ["whisper-rs/vulkan"]
+# OpenMP thread pool for ggml's CPU backend (instead of ggml's own).
+openmp = ["whisper-rs/openmp"]
 
 [profile.release]
 codegen-units = 1

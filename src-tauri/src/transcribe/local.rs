@@ -75,7 +75,7 @@ impl LocalWhisper {
         // PIPPO_FORCE_CPU=1: diagnostics / benchmarking of the CPU path.
         params
             .use_gpu(std::env::var_os("PIPPO_FORCE_CPU").is_none())
-            .flash_attn(true);
+            .flash_attn(std::env::var_os("PIPPO_NO_FLASH").is_none());
         let ctx = WhisperContext::new_with_params(path_str, params)
             .map_err(|e| anyhow!("не удалось загрузить модель: {e}"))?;
         let state = ctx.create_state().map_err(|e| anyhow!("whisper state: {e}"))?;
@@ -127,6 +127,9 @@ impl LocalWhisper {
 
     /// Threads given to whisper.cpp.
     pub fn threads() -> usize {
+        if let Some(n) = std::env::var("PIPPO_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) {
+            return n.max(1);
+        }
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8)
     }
 

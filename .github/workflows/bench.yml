@@ -70,6 +70,7 @@ jobs:
 
       - name: Run bench
         shell: bash
+        timeout-minutes: 60
         env:
           BENCH_RUNS: "2"
         run: |
@@ -82,7 +83,7 @@ jobs:
           status=0
           for m in ggml-base.bin ggml-small.bin ggml-large-v3-turbo-q5_0.bin; do
             echo "::group::$m"
-            BENCH_SUMMARY="$GITHUB_STEP_SUMMARY" timeout 1800 "$exe" bench "models/$m" || { echo "::error::bench failed for $m"; status=1; }
+            BENCH_SUMMARY="$GITHUB_STEP_SUMMARY" "$exe" bench "models/$m" || { echo "::error::bench failed for $m"; status=1; }
             echo "::endgroup::"
           done
           exit $status

@@ -27,6 +27,7 @@ use crate::{
     settings::SettingsStore,
     transcribe::{
         local::LocalWhisper,
+        worker::WhisperWorker,
         models::{ModelId, ModelManager},
     },
 };
@@ -37,7 +38,8 @@ pub type ProbeResult = Option<Option<&'static str>>;
 pub struct AppState {
     pub settings: SettingsStore,
     pub recorder: Recorder,
-    pub whisper: Arc<LocalWhisper>,
+    /// whisper.cpp runs in a worker process that exits when the model is unloaded.
+    pub whisper: Arc<WhisperWorker>,
     pub models: ModelManager,
     pub phase: Mutex<Phase>,
     pub focus: Mutex<Option<FocusTarget>>,
@@ -71,36 +73,6 @@ impl AppState {
     pub fn session(&self) -> u64 {
         self.session.load(std::sync::atomic::Ordering::SeqCst)
     }
-}
-
-/// Loads the local model once in the background right after launch and frees it
-/// again. The first load in a fresh process pays for disk reads and Metal pipeline
-/// setup (several seconds); doing it here keeps that off the first dictation, and
-/// idle memory is back to normal a moment later.
-fn warm_up_model(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let s = state.settings.get();
-    if s.engine != settings::EngineKind::Local || !state.models.is_downloaded(s.model) {
-        return;
-    }
-    let path = state.models.path(s.model);
-    let whisper = state.whisper.clone();
-    let app = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        let generation = whisper.generation();
-        let t = std::time::Instant::now();
-        if let Err(e) = whisper.ensure_loaded(&path) {
-            tracing::warn!("warm-up: {e:#}");
-            return;
-        }
-        tracing::info!("warm-up done in {:?}", t.elapsed());
-        let st = app.state::<AppState>();
-        // A recording started meanwhile owns the model now.
-        if whisper.generation() == generation && *st.phase.lock() == Phase::Idle {
-            whisper.unload();
-        }
-    });
 }
 
 /// Logs hardware / threads / model (so a log from a slow machine says why), then
@@ -290,7 +262,7 @@ pub fn run() {
                 settings: store,
                 recorder: Recorder::default(),
                 whisper: {
-                    let w = LocalWhisper::default();
+                    let w = WhisperWorker::default();
                     w.set_use_gpu(s.use_gpu);
                     Arc::new(w)
                 },
@@ -320,7 +292,6 @@ pub fn run() {
             }
             controller::spawn(handle.clone());
             startup_report_and_auto_model(&handle);
-            warm_up_model(&handle);
             updater::spawn_checker(&handle);
             if let Err(e) = hotkey::apply(&handle, &s.hotkey) {
                 tracing::warn!("hotkey: {e:#}");

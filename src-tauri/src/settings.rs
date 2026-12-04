@@ -65,7 +65,14 @@ pub struct Settings {
     pub unload_after_min: u32,
     pub paste_method: PasteMethod,
     pub onboarding_done: bool,
+    /// Schema version, for one-time migrations of old defaults (0 = before 0.2).
+    /// Field-level default: a file without the key is old (0), not current.
+    #[serde(default)]
+    pub settings_version: u32,
 }
+
+/// Current [`Settings::settings_version`].
+const SETTINGS_VERSION: u32 = 2;
 
 pub fn default_hotkey() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -91,9 +98,12 @@ impl Default for Settings {
             api_model: "whisper-1".into(),
             autostart: true,
             sounds: true,
-            unload_after_min: 10,
+            // The model process is cheap to restart (it loads while the user speaks),
+            // so it does not sit in RAM for long. 0 = keep it loaded.
+            unload_after_min: 2,
             paste_method: PasteMethod::Clipboard,
             onboarding_done: false,
+            settings_version: SETTINGS_VERSION,
         }
     }
 }
@@ -113,9 +123,29 @@ impl SettingsStore {
             }),
             Err(_) => Settings::default(),
         };
-        Self {
+        let store = Self {
             path,
             inner: RwLock::new(inner),
+        };
+        store.migrate();
+        store
+    }
+
+    /// One-time updates of values that were defaults in older versions.
+    fn migrate(&self) {
+        let s = self.get();
+        if s.settings_version >= SETTINGS_VERSION || !self.path.exists() {
+            return;
+        }
+        let res = self.update(|s| {
+            if s.settings_version < 2 && s.unload_after_min == 10 {
+                // 0.1.x kept the model 10 min by default; now it is 2 (still configurable).
+                s.unload_after_min = 2;
+            }
+            s.settings_version = SETTINGS_VERSION;
+        });
+        if let Err(e) = res {
+            tracing::warn!("settings migration: {e:#}");
         }
     }
 
@@ -173,4 +203,24 @@ pub fn set_api_key(key: &str) -> anyhow::Result<()> {
         return Ok(());
     }
     entry.set_password(key).context("save API key to keychain")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_old_unload_default() {
+        let dir = std::env::temp_dir().join(format!("pippo-settings-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), r#"{"unloadAfterMin":10,"onboardingDone":true}"#).unwrap();
+        let s = SettingsStore::load(&dir).get();
+        assert_eq!(s.unload_after_min, 2);
+        assert_eq!(s.settings_version, SETTINGS_VERSION);
+        assert!(s.model_auto && s.use_gpu);
+        // A deliberate choice made after the migration is kept.
+        std::fs::write(dir.join("settings.json"), r#"{"unloadAfterMin":10,"settingsVersion":2}"#).unwrap();
+        assert_eq!(SettingsStore::load(&dir).get().unload_after_min, 10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

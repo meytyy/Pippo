@@ -23,8 +23,51 @@ use std::{
 use pippo_lib::{
     audio::dsp::{self, Trimmed},
     diag::{self, SystemReport},
-    transcribe::{local::LocalWhisper, TranscribeOptions},
+    transcribe::{local::LocalWhisper, worker::WhisperWorker, TranscribeOptions},
 };
+
+/// In-process whisper, or the worker process the app uses (BENCH_WORKER=1).
+enum Engine {
+    Local(LocalWhisper),
+    Worker(WhisperWorker),
+}
+
+impl Engine {
+    fn ensure_loaded(&self, m: &Path) -> anyhow::Result<()> {
+        match self {
+            Engine::Local(w) => w.ensure_loaded(m),
+            Engine::Worker(w) => w.ensure_loaded(m),
+        }
+    }
+    fn detect_language(&self, m: &Path, a: &[f32]) -> anyhow::Result<Option<(&'static str, f32)>> {
+        match self {
+            Engine::Local(w) => w.detect_language(m, a),
+            Engine::Worker(w) => w.detect_language(m, a),
+        }
+    }
+    fn transcribe_with(&self, m: &Path, a: &[f32], o: &TranscribeOptions) -> anyhow::Result<String> {
+        match self {
+            Engine::Local(w) => w.transcribe_with(m, a, o),
+            Engine::Worker(w) => w.transcribe_with(m, a, o),
+        }
+    }
+    fn unload(&self) {
+        match self {
+            Engine::Local(w) => w.unload(),
+            Engine::Worker(w) => w.unload(),
+        }
+    }
+}
+
+fn engine() -> Engine {
+    if std::env::var_os("BENCH_WORKER").is_some() {
+        let w = WhisperWorker::default();
+        w.set_use_gpu(std::env::var_os("PIPPO_FORCE_CPU").is_none());
+        Engine::Worker(w)
+    } else {
+        Engine::Local(LocalWhisper::default())
+    }
+}
 
 fn read_wav(path: &Path) -> anyhow::Result<(Vec<f32>, u32)> {
     let bytes = std::fs::read(path)?;
@@ -100,6 +143,8 @@ fn ms(d: Duration) -> String {
 }
 
 fn main() -> anyhow::Result<()> {
+    // BENCH_WORKER=1 runs the model in a worker process, like the app.
+    pippo_lib::transcribe::worker::run_if_worker();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new(
             std::env::var("PIPPO_LOG").unwrap_or_else(|_| "warn".into()),
@@ -156,7 +201,7 @@ fn main() -> anyhow::Result<()> {
         // Does memory go back to the OS after a model is dropped?
         let show = |what: &str| println!("{what:<28} {:>6.0} MB", diag::mb(diag::memory().current));
         show("start");
-        let w = LocalWhisper::default();
+        let w = engine();
         for i in 1..=3 {
             w.ensure_loaded(&model)?;
             show(&format!("loaded #{i}"));
@@ -171,7 +216,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let mem_before = diag::memory().current;
-    let whisper = LocalWhisper::default();
+    let whisper = engine();
     let t = Instant::now();
     whisper.ensure_loaded(&model)?;
     let load = t.elapsed();

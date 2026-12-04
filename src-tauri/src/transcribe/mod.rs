@@ -4,6 +4,7 @@ pub mod filter;
 pub mod local;
 pub mod models;
 pub mod openai;
+pub mod worker;
 
 /// Options shared by all engines.
 #[derive(Debug, Clone, Default)]

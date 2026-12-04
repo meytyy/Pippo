@@ -300,7 +300,7 @@ pub fn encoder_window(samples: usize) -> i32 {
 
 /// [`Transcriber`] bound to a specific model file.
 pub struct LocalTranscriber {
-    pub whisper: Arc<LocalWhisper>,
+    pub whisper: Arc<super::worker::WhisperWorker>,
     pub model_path: PathBuf,
 }
 

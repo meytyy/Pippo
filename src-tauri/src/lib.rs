@@ -103,12 +103,9 @@ fn warm_up_model(app: &AppHandle) {
     });
 }
 
-/// Logs hardware / threads / model (so a log from a slow machine says why), then,
-/// if the model follows the recommendation, switches to the best model for this
-/// hardware, downloading it in the background first if needed. Also replaces a
-/// legacy unquantised download of the current model with the quantised file.
-///
-/// Off the main thread; nothing here initialises ggml or a GPU driver.
+/// Logs hardware / threads / model (so a log from a slow machine says why), then
+/// applies the recommended model. Off the main thread; nothing here initialises
+/// ggml or a GPU driver.
 fn startup_report_and_auto_model(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
@@ -116,7 +113,7 @@ fn startup_report_and_auto_model(app: &AppHandle) {
         let s = state.settings.get();
         let hw = diag::Hardware::detect();
         hw.log(LocalWhisper::threads());
-        let rec = ModelId::recommended_for(&hw);
+        let rec = ModelId::recommended();
         tracing::info!(
             "engine {:?}, model {:?} ({}, {}), auto {}, recommended {:?}, gpu setting {}",
             s.engine,
@@ -128,6 +125,19 @@ fn startup_report_and_auto_model(app: &AppHandle) {
             s.use_gpu
         );
         tracing::info!("memory at startup: {:.0} MB", diag::mb(diag::memory().current));
+        apply_recommended_model(&app);
+    });
+}
+
+/// If the model follows the recommendation, switches to the best model for this
+/// hardware (downloading it in the background first if needed). Also replaces a
+/// legacy unquantised download of the current model with the quantised file.
+pub fn apply_recommended_model(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        let s = state.settings.get();
+        let rec = ModelId::recommended();
         // Before onboarding the user downloads the model there.
         if s.engine != settings::EngineKind::Local || !s.onboarding_done {
             return;

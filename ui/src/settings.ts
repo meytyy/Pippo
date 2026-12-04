@@ -180,7 +180,20 @@ function engineBlock(): string {
       <div class="label"><strong>Движок</strong><span>${s.engine === "local" ? "Работает офлайн, аудио не покидает компьютер" : "Облачное распознавание через API"}</span></div>
       ${seg("engine", s.engine, [["local", "Локально"], ["api", "API"]])}
     </div>
-    ${s.engine === "local" ? `<div id="models">${modelsBlock()}</div>` : apiBlock()}`;
+    ${s.engine === "local" ? `<div id="models">${modelsBlock()}</div>${localOptionsBlock()}` : apiBlock()}`;
+}
+
+function localOptionsBlock(): string {
+  const s = info.settings;
+  return `
+    <div class="row">
+      <div class="label"><strong>Подбирать модель под компьютер</strong><span>${s.modelAuto ? "Pippo сам скачает и включит лучшую модель для этого железа" : "Выключено: используется выбранная вами модель"}</span></div>
+      ${toggle("modelAuto", s.modelAuto)}
+    </div>
+    <div class="row">
+      <div class="label"><strong>Ускорение на видеокарте</strong><span>${isMac() ? "Metal" : "Vulkan: NVIDIA, AMD, Intel. Без видеокарты Pippo работает на процессоре"}</span></div>
+      ${toggle("useGpu", s.useGpu)}
+    </div>`;
 }
 
 function languageBlock(): string {
@@ -507,6 +520,12 @@ async function boot() {
     }
     refreshBlock("models", modelsBlock());
     updateNextButton();
+  });
+  api.onSettings(async (s) => {
+    // Changed by the app itself (e.g. switched to the recommended model).
+    info.settings = s;
+    models = await api.listModels();
+    if (view === "settings") refreshBlock("engine", engineBlock());
   });
   api.onTranscript(() => {
     document.getElementById("success")?.classList.add("show");

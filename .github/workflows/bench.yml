@@ -115,4 +115,11 @@ jobs:
             BENCH_VARIANT="${{ matrix.name }}" BENCH_SUMMARY="$GITHUB_STEP_SUMMARY" "$exe" bench "models/$m" || { echo "::error::bench failed for $m"; status=1; }
             echo "::endgroup::"
           done
+          # macOS runners expose a paravirtualised Metal device that is far slower
+          # than a real Mac's GPU; the CPU numbers are the comparable ones there.
+          if [ "${{ runner.os }}" = macOS ]; then
+            for m in ggml-base-q5_1.bin ggml-small-q5_1.bin; do
+              PIPPO_FORCE_CPU=1 BENCH_VARIANT="macos-cpu" BENCH_SUMMARY="$GITHUB_STEP_SUMMARY" "$exe" bench "models/$m" || status=1
+            done
+          fi
           exit $status

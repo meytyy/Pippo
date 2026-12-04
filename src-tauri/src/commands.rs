@@ -75,6 +75,9 @@ pub fn update_settings(app: AppHandle, state: State<'_, AppState>, patch: Value)
     }
     let saved = state.settings.update(|s| *s = next).map_err(err)?;
     let _ = app.emit("pippo://settings", &saved);
+    if saved.model_auto && !before.model_auto {
+        crate::apply_recommended_model(&app);
+    }
     Ok(saved)
 }
 

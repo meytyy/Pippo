@@ -115,7 +115,9 @@ jobs:
             args: --target universal-apple-darwin --bundles app,dmg
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
           - platform: windows-latest
-            args: --bundles nsis,msi
+            # Vulkan backend for whisper.cpp (NVIDIA / AMD / Intel GPUs). The Vulkan
+            # loader is opened at runtime; without a GPU or driver Pippo uses the CPU.
+            args: --bundles nsis,msi --features vulkan
             rust_targets: ""
     runs-on: ${{ matrix.platform }}
     steps:
@@ -148,6 +150,14 @@ jobs:
         shell: bash
         # Only on Windows: these values would break the macOS build.
         run: .github/windows-env.sh
+
+      - name: Vulkan SDK (headers + glslc for ggml's shaders)
+        if: runner.os == 'Windows'
+        uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          install_runtime: false
+          cache: true
+          stripdown: true
 
       - uses: tauri-apps/tauri-action@v1
         env:

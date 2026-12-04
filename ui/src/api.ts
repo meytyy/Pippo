@@ -11,6 +11,8 @@ export interface Settings {
   microphone: string | null;
   engine: Engine;
   model: string;
+  modelAuto: boolean;
+  useGpu: boolean;
   language: string;
   prompt: string;
   apiBaseUrl: string;
@@ -77,6 +79,7 @@ interface Api {
   showWindow(): Promise<void>;
   onDownload(cb: (p: Progress) => void): void;
   onTranscript(cb: (text: string) => void): void;
+  onSettings(cb: (s: Settings) => void): void;
 }
 
 function tauriApi(): Api {
@@ -104,6 +107,7 @@ function tauriApi(): Api {
     },
     onDownload: (cb) => void event.then((m) => m.listen<Progress>("pippo://download", (e) => cb(e.payload))),
     onTranscript: (cb) => void event.then((m) => m.listen<string>("pippo://transcript", (e) => cb(e.payload))),
+    onSettings: (cb) => void event.then((m) => m.listen<Settings>("pippo://settings", (e) => cb(e.payload))),
   };
 }
 
@@ -116,13 +120,15 @@ function mockApi(): Api {
     microphone: null,
     engine: "local",
     model: "large-v3-turbo",
+    modelAuto: true,
+    useGpu: true,
     language: "auto",
     prompt: "",
     apiBaseUrl: "https://api.openai.com/v1",
     apiModel: "whisper-1",
     autostart: true,
     sounds: true,
-    unloadAfterMin: 10,
+    unloadAfterMin: 2,
     pasteMethod: "clipboard",
     onboardingDone: q.get("view") !== "onboarding",
   };
@@ -162,6 +168,7 @@ function mockApi(): Api {
     showWindow: () => ok(undefined),
     onDownload: (cb) => void (dl = cb),
     onTranscript: () => {},
+    onSettings: () => {},
   };
 }
 

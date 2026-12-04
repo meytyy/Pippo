@@ -6,6 +6,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-04
+
 ### Fixed
 - Windows: transcription took up to several minutes. whisper.cpp was built without compiler optimisations on Windows; it is now an optimised build (AVX2/FMA/F16C), about 20–50× faster: a 10-second phrase takes ~1.5 s with the `base` model and ~5 s with `small` on a 2-core machine.
 - Windows: Pippo starts and dictates on PCs without a Vulkan driver (falls back to the CPU).

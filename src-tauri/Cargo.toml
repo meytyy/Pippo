@@ -1,6 +1,6 @@
 [package]
 name = "pippo"
-version = "0.1.1"
+version = "0.2.0"
 description = "Pippo — voice input into any text field"
 authors = ["Pippo"]
 edition = "2021"
